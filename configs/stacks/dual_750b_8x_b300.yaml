@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dual ~750B frontier agentic stack on 8x NVIDIA B300 Blackwell Ultra (sm_103a):
+#   - Island 0 (GPUs 0-3, NUMA 0, 1,074.36 GiB): 554B NVFP4 MoE + 196B FP8 Engram (HBM-full)
+#   - Island 1 (GPUs 4-7, NUMA 1, 1,074.36 GiB): 744B NVFP4 Looped Transformer (26 + 28x2 + 24)
+stack_name: dual-750b-8x-b300
+sku: B300_SXM
+node_gpu_count: 8
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+vms:
+  - vm_id: deepseek_v4_engram_750b
+    name: Flamo DeepSeek-Engram 750B Island (Native NVFP4 + HBM-Full FP8 Engram)
+    sla_tier: realtime
+    partition_mode: exclusive
+    gpu_indices: [0, 1, 2, 3]
+    numa_node: 0
+    http_port: 8000
+    master_port: 29500
+    tp_size: 4
+    ep_size: 4
+    enable_dp_attention: true
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 32.0
+    use_patch: true
+    workload:
+      model_id: flamo-deepseek-engram-750b
+      hf_repo: flamo-ai/deepseek-engram-750b-nvfp4
+      checkpoint_provenance: domain_tuned_flamo
+      backbone_params_b: 554.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 70272
+      is_mla: true
+      kv_is_mla_replicated_under_tp: true
+      target_context_tokens: 131072
+      hidden_size: 7168
+      num_attention_heads: 128
+      num_experts: 256
+      top_k: 8
+      engram:
+        params_b: 196.0
+        dtype: fp8_e4m3
+        placement: hbm_full
+        hbm_cache_gib: 0.0
+        shard_mode: column
+        ngram_orders: [2, 3, 4]
+        included_in_checkpoint_override: false
+
+  - vm_id: glm54_loop_744b
+    name: Flamo GLM-Loop 744B Island (Native NVFP4 Looped Transformer 26+28x2+24)
+    sla_tier: realtime
+    partition_mode: exclusive
+    gpu_indices: [4, 5, 6, 7]
+    numa_node: 1
+    http_port: 8001
+    master_port: 29501
+    tp_size: 4
+    ep_size: 4
+    enable_dp_attention: false
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 32.0
+    use_patch: true
+    workload:
+      model_id: flamo-glm54-loop-744b
+      hf_repo: flamo-ai/glm54-loop-744b-nvfp4
+      checkpoint_provenance: domain_tuned_flamo
+      backbone_params_b: 744.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 78643
+      is_mla: true
+      kv_is_mla_replicated_under_tp: false
+      target_context_tokens: 131072
+      hidden_size: 6144
+      num_attention_heads: 96
+      num_experts: 160
+      top_k: 8
+      loop_spec:
+        prelude_layers: 26
+        loop_layers: 28
+        loop_iterations: 2
+        coda_layers: 24
+        reuse_sparse_kv_indices: true
+        loop_swa_window_tokens: 128

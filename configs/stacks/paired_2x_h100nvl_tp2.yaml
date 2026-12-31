@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Bridged 2x NVIDIA H100 NVL (188GB combined, 600 GB/s NVLink bridge pair [0, 1])
+# serving a 123B FP8-E4M3 agentic model under EXCLUSIVE TP=2 isolation.
+stack_name: paired-2x-h100nvl-tp2
+sku: H100_NVL
+node_gpu_count: 2
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+vms:
+  - vm_id: agent_123b_fp8
+    name: Flamo Agent Flagship 123B (FP8-E4M3 on H100 NVL Bridge Pair [0,1])
+    sla_tier: realtime
+    partition_mode: exclusive
+    gpu_indices: [0, 1]
+    numa_node: 0
+    http_port: 8000
+    master_port: 29500
+    tp_size: 2
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 8.0
+    workload:
+      model_id: flamo-agent-123b-fp8
+      hf_repo: mistralai/Mistral-Large-Instruct-2411
+      checkpoint_provenance: official
+      backbone_params_b: 123.0
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 360448
+      target_context_tokens: 65536
+      hidden_size: 12288
+      num_attention_heads: 96

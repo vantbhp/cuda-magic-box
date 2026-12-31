@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-GPU NVIDIA H100 SXM5 partitioned into 4g.40gb + 3g.40gb hardware MIG slices
+# for isolated mixed-quantization (AWQ-INT4 + FP8-E4M3) multi-model agentic inference.
+stack_name: vmware-1x-h100-mig-4g3g
+sku: H100_SXM
+node_gpu_count: 1
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+vms:
+  - vm_id: planner_32b_awq
+    name: Flamo Agent Planner 32B (AWQ-INT4 on MIG 4g.40gb)
+    sla_tier: realtime
+    partition_mode: mig
+    gpu_indices: [0]
+    numa_node: 0
+    mig_profile: 4g.40gb
+    mig_slice_id: slice_4g
+    http_port: 8000
+    master_port: 29500
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 32
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-planner-32b-awq
+      hf_repo: Qwen/Qwen2.5-32B-Instruct-AWQ
+      checkpoint_provenance: official
+      backbone_params_b: 32.5
+      weight_dtype: awq_int4
+      kv_bytes_per_token: 262144
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40
+
+  - vm_id: coder_14b_fp8
+    name: Flamo Code Specialist 14B (FP8-E4M3 on MIG 3g.40gb)
+    sla_tier: standard
+    partition_mode: mig
+    gpu_indices: [0]
+    numa_node: 0
+    mig_profile: 3g.40gb
+    mig_slice_id: slice_3g
+    http_port: 8001
+    master_port: 29501
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 32
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-coder-14b-fp8
+      hf_repo: Qwen/Qwen2.5-Coder-14B-Instruct
+      checkpoint_provenance: official
+      backbone_params_b: 14.7
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 196608
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40

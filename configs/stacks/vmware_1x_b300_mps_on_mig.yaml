@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-GPU NVIDIA B300 Blackwell Ultra (288GB, sm_103a) combining a dedicated
+# hardware MIG 4g.135gb SLA slice with a nested MPS-on-MIG 3g.135gb shared slice.
+stack_name: vmware-1x-b300-mps-on-mig
+sku: B300_SXM
+node_gpu_count: 1
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+mps_pipe_root: /tmp/nvidia-mps
+allow_mps_sm_oversubscription: true
+vms:
+  - vm_id: flagship_120b_nvfp4
+    name: Flamo Flagship Agent 120B (Native NVFP4 on MIG 4g.135gb)
+    sla_tier: realtime
+    partition_mode: mig
+    gpu_indices: [0]
+    numa_node: 0
+    mig_profile: 4g.135gb
+    mig_slice_id: slice_4g_dedicated
+    http_port: 8000
+    master_port: 29500
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 8.0
+    use_patch: true
+    workload:
+      model_id: flamo-flagship-120b-nvfp4
+      hf_repo: flamo-ai/flamo-agent-120b-nvfp4
+      checkpoint_provenance: domain_tuned_flamo
+      backbone_params_b: 120.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 70272
+      is_mla: true
+      target_context_tokens: 131072
+      hidden_size: 5120
+      num_attention_heads: 64
+      num_experts: 128
+      top_k: 8
+
+  - vm_id: coder_72b_mxfp4
+    name: Flamo Specialist Coder 72B (Native MXFP4 on MPS-on-MIG 3g.135gb)
+    sla_tier: standard
+    partition_mode: mps_on_mig
+    gpu_indices: [0]
+    numa_node: 0
+    mig_profile: 3g.135gb
+    mig_slice_id: slice_3g_shared
+    mps_active_thread_pct: 60.0
+    mps_pinned_mem_limit_gib: 80.0
+    http_port: 8001
+    master_port: 29501
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 6.0
+    workload:
+      model_id: flamo-coder-72b-mxfp4
+      hf_repo: Qwen/Qwen2.5-72B-Instruct
+      checkpoint_provenance: community_mxfp4
+      backbone_params_b: 72.7
+      weight_dtype: mxfp4
+      kv_bytes_per_token: 327680
+      target_context_tokens: 65536
+      hidden_size: 8192
+      num_attention_heads: 64
+
+  - vm_id: vision_32b_fp8
+    name: Flamo Tool & Vision 32B (FP8-E4M3 on MPS-on-MIG 3g.135gb)
+    sla_tier: batch
+    partition_mode: mps_on_mig
+    gpu_indices: [0]
+    numa_node: 0
+    mig_profile: 3g.135gb
+    mig_slice_id: slice_3g_shared
+    mps_active_thread_pct: 40.0
+    mps_pinned_mem_limit_gib: 53.4
+    http_port: 8002
+    master_port: 29502
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-vision-32b-fp8
+      hf_repo: Qwen/Qwen2.5-VL-32B-Instruct
+      checkpoint_provenance: official
+      backbone_params_b: 32.5
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 262144
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40

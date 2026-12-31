@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+# Hybrid 4x NVIDIA H100 NVL node combining all three GPU tenancy classes:
+#   - GPUs [0, 1]: EXCLUSIVE TP=2 across NVLink Bridge Pair (600 GB/s)
+#   - GPU  [2]   : MIG_HOST (4g.47gb + 3g.47gb hardware-isolated slices)
+#   - GPU  [3]   : MPS shared GPU (2 mixed-quant co-tenants with RT-03 limits)
+stack_name: hybrid-4x-h100nvl-pair-mig-mps
+sku: H100_NVL
+node_gpu_count: 4
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+mps_pipe_root: /tmp/nvidia-mps
+allow_mps_sm_oversubscription: true
+vms:
+  - vm_id: flagship_123b_fp8
+    name: Flamo Flagship 123B (FP8-E4M3 on NVLink Pair [0,1])
+    sla_tier: realtime
+    partition_mode: exclusive
+    gpu_indices: [0, 1]
+    numa_node: 0
+    http_port: 8000
+    master_port: 29500
+    tp_size: 2
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 8.0
+    workload:
+      model_id: flamo-flagship-123b-fp8
+      hf_repo: mistralai/Mistral-Large-Instruct-2411
+      checkpoint_provenance: official
+      backbone_params_b: 123.0
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 360448
+      target_context_tokens: 65536
+      hidden_size: 12288
+      num_attention_heads: 96
+
+  - vm_id: planner_32b_awq
+    name: Flamo Planner 32B (AWQ-INT4 on GPU 2 MIG 4g.47gb)
+    sla_tier: realtime
+    partition_mode: mig
+    gpu_indices: [2]
+    numa_node: 1
+    mig_profile: 4g.47gb
+    mig_slice_id: slice_4g
+    http_port: 8001
+    master_port: 29501
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 32
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-planner-32b-awq
+      hf_repo: Qwen/Qwen2.5-32B-Instruct-AWQ
+      checkpoint_provenance: official
+      backbone_params_b: 32.5
+      weight_dtype: awq_int4
+      kv_bytes_per_token: 262144
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40
+
+  - vm_id: coder_14b_fp8
+    name: Flamo Coder 14B (FP8-E4M3 on GPU 2 MIG 3g.47gb)
+    sla_tier: standard
+    partition_mode: mig
+    gpu_indices: [2]
+    numa_node: 1
+    mig_profile: 3g.47gb
+    mig_slice_id: slice_3g
+    http_port: 8002
+    master_port: 29502
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 32
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-coder-14b-fp8
+      hf_repo: Qwen/Qwen2.5-Coder-14B-Instruct
+      checkpoint_provenance: official
+      backbone_params_b: 14.7
+      weight_dtype: fp8_e4m3
+      kv_bytes_per_token: 196608
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40
+
+  - vm_id: router_32b_awq
+    name: Flamo Router 32B (AWQ-INT4 on GPU 3 MPS 60% SM / 56 GiB)
+    sla_tier: standard
+    partition_mode: mps
+    gpu_indices: [3]
+    numa_node: 1
+    mps_active_thread_pct: 60.0
+    mps_pinned_mem_limit_gib: 56.0
+    http_port: 8003
+    master_port: 29503
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: flamo-router-32b-awq
+      hf_repo: Qwen/Qwen2.5-32B-Instruct-AWQ
+      checkpoint_provenance: official
+      backbone_params_b: 32.5
+      weight_dtype: awq_int4
+      kv_bytes_per_token: 262144
+      target_context_tokens: 32768
+      hidden_size: 5120
+      num_attention_heads: 40
+
+  - vm_id: guard_8b_bf16
+    name: Flamo Policy Guard 8B (BF16 on GPU 3 MPS 40% SM / 36.98 GiB)
+    sla_tier: batch
+    partition_mode: mps
+    gpu_indices: [3]
+    numa_node: 1
+    mps_active_thread_pct: 40.0
+    mps_pinned_mem_limit_gib: 36.98
+    http_port: 8004
+    master_port: 29504
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 32
+    min_kv_headroom_gib: 2.0
+    workload:
+      model_id: flamo-guard-8b-bf16
+      hf_repo: meta-llama/Llama-3.1-8B-Instruct
+      checkpoint_provenance: domain_tuned_flamo
+      backbone_params_b: 8.0
+      weight_dtype: bf16
+      kv_bytes_per_token: 131072
+      target_context_tokens: 32768
+      hidden_size: 4096
+      num_attention_heads: 32

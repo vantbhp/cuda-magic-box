@@ -1,0 +1,18 @@
+cuda-magic-box
+Copyright 2026 Flamo / cuda-magic-box Contributors
+
+This product includes software developed by the Flamo / cuda-magic-box
+project contributors under the Apache License, Version 2.0.
+
+Trademark & Independence Notice:
+NVIDIA, the NVIDIA logo, CUDA, Hopper, Blackwell, NVLink, NVSwitch, Nsight,
+TensorRT, and Brev are trademarks and/or registered trademarks of NVIDIA
+Corporation in the U.S. and other countries. VMware is a registered trademark
+of Broadcom Inc. / VMware LLC, referenced solely as a descriptive architectural
+analogy for GPU virtualization and multi-tenant isolation. Other product and
+model names used in this repository are for identification purposes only and
+may be trademarks of their respective owners.
+
+cuda-magic-box is an independent open-source project and is not affiliated
+with, endorsed by, sponsored by, or certified by NVIDIA Corporation or
+Broadcom Inc. / VMware LLC.

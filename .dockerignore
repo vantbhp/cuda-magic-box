@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+build
+reports
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.pyc
+*.cubin
+*.ptx
+*.sass
+*.ptxas.log
+*.so
+*.dylib
+.DS_Store

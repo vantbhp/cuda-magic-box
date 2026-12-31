@@ -1,0 +1,100 @@
+# syntax=docker/dockerfile:1.7
+# SPDX-License-Identifier: Apache-2.0
+# Offline CUDA 12.9 cross-compilation & Gate-1 verification image.
+# Requires ZERO physical GPU and ZERO /dev/nvidia* at build time or runtime.
+# Flip CUDA_VERSION/CUDA_PKG_VER via --build-arg for CUDA 13.0 forward testing.
+
+FROM public.ecr.aws/ubuntu/ubuntu:24.04
+
+ARG CUDA_VERSION=12.9
+ARG CUDA_PKG_VER=12-9
+ARG TARGETARCH
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_VERSION=${CUDA_VERSION} \
+    CUDA_HOME=/usr/local/cuda-${CUDA_VERSION} \
+    CUDA_PATH=/usr/local/cuda-${CUDA_VERSION} \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:/usr/local/cuda-${CUDA_VERSION}/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 1. Minimal OS dependencies + NVIDIA CUDA keyring + minimal offline compiler closure
+RUN bash -euo pipefail -c '\
+    apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+        file \
+        git \
+        build-essential \
+        g++ \
+        python3 \
+        python3-venv \
+    && ARCH_DEB="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && case "${ARCH_DEB}" in \
+        amd64) CUDA_REPO_ARCH="x86_64" ;; \
+        arm64) CUDA_REPO_ARCH="sbsa" ;; \
+        *) echo "Unsupported TARGETARCH: ${ARCH_DEB}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${CUDA_REPO_ARCH}/cuda-keyring_1.1-1_all.deb" \
+        -o /tmp/cuda-keyring_1.1-1_all.deb \
+    && dpkg -i /tmp/cuda-keyring_1.1-1_all.deb \
+    && rm -f /tmp/cuda-keyring_1.1-1_all.deb \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        "cuda-nvcc-${CUDA_PKG_VER}" \
+        "cuda-cuobjdump-${CUDA_PKG_VER}" \
+        "cuda-cudart-dev-${CUDA_PKG_VER}" \
+        "cuda-cccl-${CUDA_PKG_VER}" \
+        "cuda-crt-${CUDA_PKG_VER}" \
+        "cuda-nvdisasm-${CUDA_PKG_VER}" \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*'
+
+# 2. Python Gate-1 verification virtualenv
+COPY docker/requirements-gate1.txt /tmp/requirements-gate1.txt
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements-gate1.txt \
+    && rm -f /tmp/requirements-gate1.txt
+
+# 3. Build-time CPU-only offline smoke verification (ZERO GPU / ZERO /dev/nvidia*)
+#    (a) Verify nvcc offline .cubin compilation for sm_90a, sm_100a, sm_103a + SASS + res-usage
+#    (b) Verify host C++20 shared library compilation with g++ and ctypes invocation
+RUN bash -euo pipefail -c '\
+    ! compgen -G "/dev/nvidia*" >/dev/null \
+    && printf "%s\n" \
+        "#include <cuda_runtime.h>" \
+        "extern \"C\" __global__ void cmb_smoke_add(const float* in_buf, float* out_buf, int n) {" \
+        "    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);" \
+        "    if (idx < n) { out_buf[idx] = in_buf[idx] + 1.0f; }" \
+        "}" > /tmp/cmb_smoke_kernel.cu \
+    && for cc in 90a 100a 103a; do \
+        nvcc -cubin -O3 -std=c++20 \
+            -gencode="arch=compute_${cc},code=sm_${cc}" \
+            --ptxas-options=-v \
+            /tmp/cmb_smoke_kernel.cu \
+            -o "/tmp/cmb_smoke_sm_${cc}.cubin"; \
+        cuobjdump -sass "/tmp/cmb_smoke_sm_${cc}.cubin" > "/tmp/cmb_smoke_sm_${cc}.sass"; \
+        grep -q "EXIT" "/tmp/cmb_smoke_sm_${cc}.sass"; \
+        cuobjdump -res-usage "/tmp/cmb_smoke_sm_${cc}.cubin" > "/tmp/cmb_smoke_sm_${cc}.res"; \
+        grep -q "REG:" "/tmp/cmb_smoke_sm_${cc}.res"; \
+    done \
+    && printf "%s\n" \
+        "#include <cmath>" \
+        "extern \"C\" float cmb_host_smoke_fma(float a, float b, float c) { return std::fmaf(a, b, c); }" \
+        > /tmp/cmb_smoke_host.cpp \
+    && g++ \
+        -std=c++20 \
+        -O2 \
+        -ffp-contract=off \
+        -fno-fast-math \
+        -shared \
+        -fPIC \
+        /tmp/cmb_smoke_host.cpp \
+        -o /tmp/libcmb_smoke_host.so \
+    && /opt/venv/bin/python -c "import ctypes; lib = ctypes.CDLL(\"/tmp/libcmb_smoke_host.so\"); lib.cmb_host_smoke_fma.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]; lib.cmb_host_smoke_fma.restype = ctypes.c_float; assert lib.cmb_host_smoke_fma(2.0, 3.0, 1.0) == 7.0" \
+    && rm -f /tmp/cmb_smoke_kernel.cu /tmp/cmb_smoke_*.cubin /tmp/cmb_smoke_*.sass /tmp/cmb_smoke_*.res \
+             /tmp/cmb_smoke_host.cpp /tmp/libcmb_smoke_host.so'
+
+WORKDIR /workspace
+CMD ["bash", "./scripts/run_gate1.sh"]
