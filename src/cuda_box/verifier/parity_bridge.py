@@ -112,7 +112,14 @@ def compile_cpu_parity_bridge(
         "-o",
         str(tmp_out),
     ]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        if tmp_out.exists():
+            tmp_out.unlink()
+        raise RuntimeError(
+            f"Timed out compiling CPU parity bridge with {cxx} after 120s."
+        ) from exc
     if proc.returncode != 0:
         if tmp_out.exists():
             tmp_out.unlink()
@@ -122,6 +129,65 @@ def compile_cpu_parity_bridge(
         )
     os.replace(tmp_out, lib_path)
     return lib_path
+
+
+def _validate_array_dtype(arr: npt.NDArray[Any], expected_dtype: type[np.generic], name: str) -> None:
+    if arr.dtype != np.dtype(expected_dtype):
+        raise ValueError(
+            f"{name} must have dtype {np.dtype(expected_dtype)}, got {arr.dtype}."
+        )
+
+
+def _validate_glm_optional_buffers(
+    *,
+    num_tokens: int,
+    hidden_dim: int,
+    gate_per_token: npt.NDArray[np.float32] | None,
+    norm_weight: npt.NDArray[np.float32] | None,
+    kv_reuse_mask: npt.NDArray[np.uint8] | None,
+    kv_cache_bf16: npt.NDArray[np.uint16] | None,
+) -> tuple[
+    npt.NDArray[np.float32] | None,
+    npt.NDArray[np.float32] | None,
+    npt.NDArray[np.uint8] | None,
+]:
+    gates: npt.NDArray[np.float32] | None = None
+    if gate_per_token is not None:
+        _validate_array_dtype(gate_per_token, np.float32, "gate_per_token")
+        if gate_per_token.ndim != 1 or gate_per_token.shape != (num_tokens,):
+            raise ValueError(
+                f"gate_per_token must have shape ({num_tokens},), got {gate_per_token.shape}."
+            )
+        gates = np.ascontiguousarray(gate_per_token, dtype=np.float32)
+
+    weights: npt.NDArray[np.float32] | None = None
+    if norm_weight is not None:
+        _validate_array_dtype(norm_weight, np.float32, "norm_weight")
+        if norm_weight.ndim != 1 or norm_weight.shape != (hidden_dim,):
+            raise ValueError(
+                f"norm_weight must have shape ({hidden_dim},), got {norm_weight.shape}."
+            )
+        weights = np.ascontiguousarray(norm_weight, dtype=np.float32)
+
+    mask: npt.NDArray[np.uint8] | None = None
+    if kv_reuse_mask is not None:
+        _validate_array_dtype(kv_reuse_mask, np.uint8, "kv_reuse_mask")
+        if kv_reuse_mask.ndim != 1 or kv_reuse_mask.shape != (num_tokens,):
+            raise ValueError(
+                f"kv_reuse_mask must have shape ({num_tokens},), got {kv_reuse_mask.shape}."
+            )
+        mask = np.ascontiguousarray(kv_reuse_mask, dtype=np.uint8)
+
+    if kv_cache_bf16 is not None and (
+        kv_cache_bf16.dtype != np.uint16
+        or not kv_cache_bf16.flags["C_CONTIGUOUS"]
+        or kv_cache_bf16.shape != (num_tokens, hidden_dim)
+    ):
+        raise ValueError(
+            "kv_cache_bf16 must be a C-contiguous uint16 array of shape (num_tokens, hidden_dim)"
+        )
+
+    return gates, weights, mask
 
 
 def _ptr_u8(arr: npt.NDArray[np.uint8] | None) -> ctypes.c_void_p:
@@ -398,11 +464,62 @@ class CpuParityBridge:
         aligned_16: bool = True,
     ) -> npt.NDArray[np.uint16]:
         """Run CPU mirror of `engram_hbm_gather` returning `[num_tokens, hidden_dim]` BF16."""
+        if hidden_dim < 0:
+            raise ValueError(f"hidden_dim must be >= 0, got {hidden_dim}.")
+        if local_table_rows < 0 or local_table_rows > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError(f"local_table_rows must fit in uint64, got {local_table_rows}.")
+        if shard_rank < 0 or shard_count < 0:
+            raise ValueError(
+                f"shard_rank ({shard_rank}) and shard_count ({shard_count}) must be >= 0."
+            )
+
+        _validate_array_dtype(table_bytes, np.uint8, "table_bytes")
+        _validate_array_dtype(token_keys, np.uint64, "token_keys")
+        if token_keys.ndim != 1:
+            raise ValueError(f"token_keys must be 1D, got shape {token_keys.shape}.")
+
         tbl = np.ascontiguousarray(table_bytes, dtype=np.uint8)
         keys = np.ascontiguousarray(token_keys, dtype=np.uint64)
-        scales = np.ascontiguousarray(row_scales, dtype=np.float32) if row_scales is not None else None
-        gates = np.ascontiguousarray(gate_in, dtype=np.float32) if gate_in is not None else None
         num_tokens = int(keys.shape[0])
+
+        # Validate table_bytes capacity unless ROW shard overflow guard makes table unreachable.
+        row_shard_overflow_or_invalid = (
+            shard_mode == ShardMode.ROW
+            and (
+                shard_count == 0
+                or shard_rank >= shard_count
+                or (local_table_rows > (0xFFFFFFFFFFFFFFFF // shard_count))
+            )
+        )
+        if not row_shard_overflow_or_invalid and local_table_rows > 0 and hidden_dim > 0:
+            elem_bytes = 1 if dtype_mode == DtypeMode.FP8_OCP_E4M3 else 2
+            min_table_bytes = local_table_rows * hidden_dim * elem_bytes
+            if tbl.nbytes < min_table_bytes:
+                raise ValueError(
+                    f"table_bytes too small ({tbl.nbytes} B < required {min_table_bytes} B "
+                    f"for {local_table_rows} rows x {hidden_dim} x {elem_bytes} B)."
+                )
+
+        scales: npt.NDArray[np.float32] | None = None
+        if row_scales is not None:
+            _validate_array_dtype(row_scales, np.float32, "row_scales")
+            if row_scales.ndim != 1 or (
+                not row_shard_overflow_or_invalid and row_scales.shape[0] < local_table_rows
+            ):
+                raise ValueError(
+                    f"row_scales must be 1D with length >= {local_table_rows}, got {row_scales.shape}."
+                )
+            scales = np.ascontiguousarray(row_scales, dtype=np.float32)
+
+        gates: npt.NDArray[np.float32] | None = None
+        if gate_in is not None:
+            _validate_array_dtype(gate_in, np.float32, "gate_in")
+            if gate_in.ndim != 1 or gate_in.shape[0] < num_tokens:
+                raise ValueError(
+                    f"gate_in must be 1D with length >= {num_tokens}, got {gate_in.shape}."
+                )
+            gates = np.ascontiguousarray(gate_in, dtype=np.float32)
+
         out = np.empty((num_tokens, hidden_dim), dtype=np.uint16)
 
         self._lib.cmb_cpu_engram_hbm_gather(
@@ -438,33 +555,22 @@ class CpuParityBridge:
         aligned_16: bool = True,
     ) -> tuple[npt.NDArray[np.uint16], npt.NDArray[np.uint16] | None]:
         """Run CPU mirror of `glm_loop_fused_pass_bf16` (mutates `kv_cache_bf16` in place if given)."""
+        _validate_array_dtype(x1_bf16, np.uint16, "x1_bf16")
+        _validate_array_dtype(x2_bf16, np.uint16, "x2_bf16")
         x1 = np.ascontiguousarray(x1_bf16, dtype=np.uint16)
         x2 = np.ascontiguousarray(x2_bf16, dtype=np.uint16)
         if x1.ndim != 2 or x1.shape != x2.shape:
             raise ValueError(f"Expected matching 2D shapes for x1/x2, got {x1.shape} vs {x2.shape}")
         num_tokens, hidden_dim = int(x1.shape[0]), int(x1.shape[1])
 
-        gates = (
-            np.ascontiguousarray(gate_per_token, dtype=np.float32)
-            if gate_per_token is not None
-            else None
+        gates, weights, mask = _validate_glm_optional_buffers(
+            num_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            gate_per_token=gate_per_token,
+            norm_weight=norm_weight,
+            kv_reuse_mask=kv_reuse_mask,
+            kv_cache_bf16=kv_cache_bf16,
         )
-        weights = (
-            np.ascontiguousarray(norm_weight, dtype=np.float32) if norm_weight is not None else None
-        )
-        mask = (
-            np.ascontiguousarray(kv_reuse_mask, dtype=np.uint8)
-            if kv_reuse_mask is not None
-            else None
-        )
-        if kv_cache_bf16 is not None and (
-            kv_cache_bf16.dtype != np.uint16
-            or not kv_cache_bf16.flags["C_CONTIGUOUS"]
-            or kv_cache_bf16.shape != (num_tokens, hidden_dim)
-        ):
-            raise ValueError(
-                "kv_cache_bf16 must be a C-contiguous uint16 array of shape (num_tokens, hidden_dim)"
-            )
 
         out = np.empty((num_tokens, hidden_dim), dtype=np.uint16)
         self._lib.cmb_cpu_glm_loop_fused_pass_bf16(
@@ -498,33 +604,40 @@ class CpuParityBridge:
         aligned_16: bool = True,
     ) -> tuple[npt.NDArray[np.uint16], npt.NDArray[np.uint16] | None]:
         """Run CPU mirror of `glm_loop_fused_pass_mxfp4` (block=32, E8M0 scales)."""
+        if hidden_dim < 0:
+            raise ValueError(f"hidden_dim must be >= 0, got {hidden_dim}.")
+        _validate_array_dtype(x1_fp4, np.uint8, "x1_fp4")
+        _validate_array_dtype(x2_fp4, np.uint8, "x2_fp4")
+        _validate_array_dtype(x1_e8m0_scales, np.uint8, "x1_e8m0_scales")
+        _validate_array_dtype(x2_e8m0_scales, np.uint8, "x2_e8m0_scales")
+
         p1 = np.ascontiguousarray(x1_fp4, dtype=np.uint8)
         s1 = np.ascontiguousarray(x1_e8m0_scales, dtype=np.uint8)
         p2 = np.ascontiguousarray(x2_fp4, dtype=np.uint8)
         s2 = np.ascontiguousarray(x2_e8m0_scales, dtype=np.uint8)
+        if p1.ndim != 2 or p1.shape != p2.shape:
+            raise ValueError(f"Expected matching 2D shapes for x1_fp4/x2_fp4, got {p1.shape} vs {p2.shape}.")
         num_tokens = int(p1.shape[0])
-
-        gates = (
-            np.ascontiguousarray(gate_per_token, dtype=np.float32)
-            if gate_per_token is not None
-            else None
-        )
-        weights = (
-            np.ascontiguousarray(norm_weight, dtype=np.float32) if norm_weight is not None else None
-        )
-        mask = (
-            np.ascontiguousarray(kv_reuse_mask, dtype=np.uint8)
-            if kv_reuse_mask is not None
-            else None
-        )
-        if kv_cache_bf16 is not None and (
-            kv_cache_bf16.dtype != np.uint16
-            or not kv_cache_bf16.flags["C_CONTIGUOUS"]
-            or kv_cache_bf16.shape != (num_tokens, hidden_dim)
-        ):
+        expected_packed = (hidden_dim + 1) // 2
+        expected_scales = (hidden_dim + 31) // 32
+        if p1.shape[1] != expected_packed:
             raise ValueError(
-                "kv_cache_bf16 must be a C-contiguous uint16 array of shape (num_tokens, hidden_dim)"
+                f"x1_fp4/x2_fp4 second dim must be {expected_packed} for hidden_dim={hidden_dim}, got {p1.shape[1]}."
             )
+        if s1.shape != (num_tokens, expected_scales) or s2.shape != (num_tokens, expected_scales):
+            raise ValueError(
+                f"x1_e8m0_scales/x2_e8m0_scales must have shape ({num_tokens}, {expected_scales}), "
+                f"got {s1.shape} and {s2.shape}."
+            )
+
+        gates, weights, mask = _validate_glm_optional_buffers(
+            num_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            gate_per_token=gate_per_token,
+            norm_weight=norm_weight,
+            kv_reuse_mask=kv_reuse_mask,
+            kv_cache_bf16=kv_cache_bf16,
+        )
 
         out = np.empty((num_tokens, hidden_dim), dtype=np.uint16)
         self._lib.cmb_cpu_glm_loop_fused_pass_mxfp4(
@@ -562,33 +675,40 @@ class CpuParityBridge:
         aligned_16: bool = True,
     ) -> tuple[npt.NDArray[np.uint16], npt.NDArray[np.uint16] | None]:
         """Run CPU mirror of `glm_loop_fused_pass_nvfp4` (block=16, E4M3 + FP32 global_scale)."""
+        if hidden_dim < 0:
+            raise ValueError(f"hidden_dim must be >= 0, got {hidden_dim}.")
+        _validate_array_dtype(x1_fp4, np.uint8, "x1_fp4")
+        _validate_array_dtype(x2_fp4, np.uint8, "x2_fp4")
+        _validate_array_dtype(x1_e4m3_scales, np.uint8, "x1_e4m3_scales")
+        _validate_array_dtype(x2_e4m3_scales, np.uint8, "x2_e4m3_scales")
+
         p1 = np.ascontiguousarray(x1_fp4, dtype=np.uint8)
         s1 = np.ascontiguousarray(x1_e4m3_scales, dtype=np.uint8)
         p2 = np.ascontiguousarray(x2_fp4, dtype=np.uint8)
         s2 = np.ascontiguousarray(x2_e4m3_scales, dtype=np.uint8)
+        if p1.ndim != 2 or p1.shape != p2.shape:
+            raise ValueError(f"Expected matching 2D shapes for x1_fp4/x2_fp4, got {p1.shape} vs {p2.shape}.")
         num_tokens = int(p1.shape[0])
-
-        gates = (
-            np.ascontiguousarray(gate_per_token, dtype=np.float32)
-            if gate_per_token is not None
-            else None
-        )
-        weights = (
-            np.ascontiguousarray(norm_weight, dtype=np.float32) if norm_weight is not None else None
-        )
-        mask = (
-            np.ascontiguousarray(kv_reuse_mask, dtype=np.uint8)
-            if kv_reuse_mask is not None
-            else None
-        )
-        if kv_cache_bf16 is not None and (
-            kv_cache_bf16.dtype != np.uint16
-            or not kv_cache_bf16.flags["C_CONTIGUOUS"]
-            or kv_cache_bf16.shape != (num_tokens, hidden_dim)
-        ):
+        expected_packed = (hidden_dim + 1) // 2
+        expected_scales = (hidden_dim + 15) // 16
+        if p1.shape[1] != expected_packed:
             raise ValueError(
-                "kv_cache_bf16 must be a C-contiguous uint16 array of shape (num_tokens, hidden_dim)"
+                f"x1_fp4/x2_fp4 second dim must be {expected_packed} for hidden_dim={hidden_dim}, got {p1.shape[1]}."
             )
+        if s1.shape != (num_tokens, expected_scales) or s2.shape != (num_tokens, expected_scales):
+            raise ValueError(
+                f"x1_e4m3_scales/x2_e4m3_scales must have shape ({num_tokens}, {expected_scales}), "
+                f"got {s1.shape} and {s2.shape}."
+            )
+
+        gates, weights, mask = _validate_glm_optional_buffers(
+            num_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            gate_per_token=gate_per_token,
+            norm_weight=norm_weight,
+            kv_reuse_mask=kv_reuse_mask,
+            kv_cache_bf16=kv_cache_bf16,
+        )
 
         out = np.empty((num_tokens, hidden_dim), dtype=np.uint16)
         self._lib.cmb_cpu_glm_loop_fused_pass_nvfp4(

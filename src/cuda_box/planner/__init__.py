@@ -40,17 +40,24 @@ if TYPE_CHECKING:
     from cuda_box.planner.calculator import (
         ENGRAM_BYTES_PER_PARAM,
         QUANT_BYTES_PER_PARAM,
+        compute_vm_private_overhead_gib,
         load_stack_config,
         mig_slice_env_var,
         plan_stack,
         resolve_vm_backends,
     )
     from cuda_box.planner.emitter import EmitFormat, emit_stack_artifacts
+    from cuda_box.planner.mesh_export import (
+        build_mesh_export_document,
+        export_mesh_file,
+        render_mesh_export_yaml,
+    )
 
 _LAZY_CALCULATOR_EXPORTS: frozenset[str] = frozenset(
     {
         "ENGRAM_BYTES_PER_PARAM",
         "QUANT_BYTES_PER_PARAM",
+        "compute_vm_private_overhead_gib",
         "load_stack_config",
         "mig_slice_env_var",
         "plan_stack",
@@ -58,10 +65,13 @@ _LAZY_CALCULATOR_EXPORTS: frozenset[str] = frozenset(
     }
 )
 _LAZY_EMITTER_EXPORTS: frozenset[str] = frozenset({"EmitFormat", "emit_stack_artifacts"})
+_LAZY_MESH_EXPORTS: frozenset[str] = frozenset(
+    {"build_mesh_export_document", "export_mesh_file", "render_mesh_export_yaml"}
+)
 
 
 def __getattr__(name: str) -> Any:
-    """Lazily resolve calculator/emitter symbols to avoid hardware <-> planner import cycles."""
+    """Lazily resolve calculator/emitter/mesh_export symbols to avoid import cycles."""
     if name in _LAZY_CALCULATOR_EXPORTS:
         from cuda_box.planner import calculator
 
@@ -70,6 +80,10 @@ def __getattr__(name: str) -> Any:
         from cuda_box.planner import emitter
 
         return getattr(emitter, name)
+    if name in _LAZY_MESH_EXPORTS:
+        from cuda_box.planner import mesh_export
+
+        return getattr(mesh_export, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -105,9 +119,13 @@ __all__ = [
     "StrictModel",
     "VmPlanResult",
     "VmStatus",
+    "build_mesh_export_document",
+    "compute_vm_private_overhead_gib",
     "emit_stack_artifacts",
+    "export_mesh_file",
     "load_stack_config",
     "mig_slice_env_var",
     "plan_stack",
+    "render_mesh_export_yaml",
     "resolve_vm_backends",
 ]

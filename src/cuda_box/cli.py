@@ -20,6 +20,7 @@ from cuda_box.fallback.log_scanner import LogAuditReport, scan_sglang_log
 from cuda_box.hardware.profiles import resolve_sku
 from cuda_box.planner.calculator import load_stack_config, plan_stack
 from cuda_box.planner.emitter import emit_stack_artifacts
+from cuda_box.planner.mesh_export import render_mesh_export_yaml
 from cuda_box.planner.schema import (
     DEC_GB_TO_GIB,
     CudaSKU,
@@ -370,6 +371,94 @@ def emit_cmd(
     for path in emitted:
         table.add_row(str(path))
     console.print(table)
+
+
+@app.command("export-mesh")
+def export_mesh_cmd(
+    stack_yaml: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            readable=True,
+            help="Path to a HypervisorStackConfig YAML file.",
+        ),
+    ],
+    node_id: Annotated[
+        str | None,
+        typer.Option(
+            "--node-id",
+            help="Mesh node_id slug (default: derived from SKU, e.g. cuda-b300-sxm-01).",
+        ),
+    ] = None,
+    tailscale_ip: Annotated[
+        str,
+        typer.Option(
+            "--tailscale-ip",
+            help="Node Tailscale/private IP used for slice endpoints (default: 100.64.10.1).",
+        ),
+    ] = "100.64.10.1",
+    cost_tier: Annotated[
+        str,
+        typer.Option(
+            "--cost-tier",
+            help="Ordinal node/pool cost tier (spot_burst|economy|workhorse|flagship).",
+        ),
+    ] = "flagship",
+    sku: Annotated[
+        str | None,
+        typer.Option(
+            "--sku",
+            help="Optional target NVIDIA SKU override.",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Optional file path to write rendered YAML (prints to stdout when omitted).",
+        ),
+    ] = None,
+    fragment: Annotated[
+        bool,
+        typer.Option(
+            "--fragment",
+            help="Emit a reusable magic-box-node/v1 node fragment instead of standalone MeshConfig.",
+        ),
+    ] = False,
+) -> None:
+    """Export a validated stack plan as a magic-box-mesh/v1 MeshConfig or magic-box-node/v1 fragment."""
+    try:
+        resolved_sku = _parse_optional_sku(sku)
+        config = load_stack_config(stack_yaml)
+        plan = plan_stack(config, sku_override=resolved_sku)
+        if _is_plan_oom(plan):
+            err_console.print(
+                f"[bold red]Refusing to export mesh:[/bold red] Stack '{plan.stack_name}' is "
+                f"infeasible/OOM on {plan.sku.value}."
+            )
+            raise typer.Exit(code=1)
+        rendered = render_mesh_export_yaml(
+            config,
+            plan,
+            stack_config_ref=f"cuda-magic-box/configs/stacks/{stack_yaml.name}",
+            node_id=node_id,
+            tailscale_ip=tailscale_ip,
+            cost_tier=cost_tier,
+            fragment=fragment,
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        err_console.print(f"[bold red]Export-mesh error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+        err_console.print(f"[bold green]Exported mesh YAML:[/bold green] {output}")
+    else:
+        typer.echo(rendered, nl=False)
 
 
 def _render_doctor_report(report: DoctorReport) -> None:

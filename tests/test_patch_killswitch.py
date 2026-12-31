@@ -579,3 +579,72 @@ def test_engram_and_glm_valid_capture_call_via_registry() -> None:
     tel = reg.all_telemetry()
     assert tel["engram"].patched_calls == 1
     assert tel["glm_loop"].patched_calls == 1
+
+
+def test_patch_spec_fail_closed_version_signature_and_sha256_checks() -> None:
+    import hashlib
+    import inspect
+
+    mod_engram, _, orig_engram, _ = _make_fake_modules()
+    exact_sha256 = hashlib.sha256(inspect.getsource(orig_engram).encode("utf-8")).hexdigest()
+
+    # 1. Version mismatch fails closed and does NOT mutate target attribute
+    reg_ver = PatchRegistry()
+    reg_ver.register(
+        build_engram_patch_spec(
+            target_module=mod_engram,
+            expected_package="sglang",
+            min_version="0.4.9",
+            max_version="0.5.0",
+            version_resolver=lambda _pkg: "0.4.2",
+        )
+    )
+    h_ver = reg_ver.apply(env={ENV_USE_PATCH: "1"})
+    assert h_ver[0].active is False
+    assert h_ver[0].status == "version_mismatch"
+    assert mod_engram.engram_hbm_gather is orig_engram
+
+    # 2. Missing expected parameter fails closed via inspect.signature
+    reg_sig = PatchRegistry()
+    reg_sig.register(
+        build_engram_patch_spec(
+            target_module=mod_engram,
+            expected_params=("table", "indices", "nonexistent_param"),
+        )
+    )
+    h_sig = reg_sig.apply(env={ENV_USE_PATCH: "1"})
+    assert h_sig[0].active is False
+    assert h_sig[0].status == "signature_mismatch"
+    assert mod_engram.engram_hbm_gather is orig_engram
+
+    # 3. Wrong SHA-256 fails closed
+    reg_sha = PatchRegistry()
+    reg_sha.register(
+        build_engram_patch_spec(
+            target_module=mod_engram,
+            target_sha256="0" * 64,
+        )
+    )
+    h_sha = reg_sha.apply(env={ENV_USE_PATCH: "1"})
+    assert h_sha[0].active is False
+    assert h_sha[0].status == "checksum_mismatch"
+    assert mod_engram.engram_hbm_gather is orig_engram
+
+    # 4. All 3 checks matching -> applies cleanly
+    reg_ok = PatchRegistry()
+    reg_ok.register(
+        build_engram_patch_spec(
+            target_module=mod_engram,
+            expected_package="sglang",
+            min_version="0.4.9",
+            max_version="0.5.0",
+            expected_params=("table", "indices"),
+            target_sha256=exact_sha256,
+            version_resolver=lambda _pkg: "0.4.9.post2",
+        )
+    )
+    h_ok = reg_ok.apply(env={ENV_USE_PATCH: "1"})
+    assert h_ok[0].active is True
+    assert h_ok[0].status == "applied"
+    reg_ok.revert()
+    assert mod_engram.engram_hbm_gather is orig_engram

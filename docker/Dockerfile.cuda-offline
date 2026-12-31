@@ -4,7 +4,7 @@
 # Requires ZERO physical GPU and ZERO /dev/nvidia* at build time or runtime.
 # Flip CUDA_VERSION/CUDA_PKG_VER via --build-arg for CUDA 13.0 forward testing.
 
-FROM public.ecr.aws/ubuntu/ubuntu:24.04
+FROM public.ecr.aws/ubuntu/ubuntu:24.04@sha256:86e3eba23a12ea0a8ca5bb5bd5031eee819f29989902554c324cfc57bf2b3f5c
 
 ARG CUDA_VERSION=12.9
 ARG CUDA_PKG_VER=12-9
@@ -15,9 +15,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda-${CUDA_VERSION} \
     CUDA_PATH=/usr/local/cuda-${CUDA_VERSION} \
     VIRTUAL_ENV=/opt/venv \
+    PIP_CACHE_DIR=/tmp/.cache/pip \
+    XDG_CACHE_HOME=/tmp/.cache \
     PATH=/opt/venv/bin:/usr/local/cuda-${CUDA_VERSION}/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# 1. Minimal OS dependencies + NVIDIA CUDA keyring + minimal offline compiler closure
+# 1. Minimal OS dependencies + SHA-256 verified NVIDIA CUDA keyring + minimal offline compiler closure
 RUN bash -euo pipefail -c '\
     apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -32,12 +34,17 @@ RUN bash -euo pipefail -c '\
         python3-venv \
     && ARCH_DEB="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && case "${ARCH_DEB}" in \
-        amd64) CUDA_REPO_ARCH="x86_64" ;; \
-        arm64) CUDA_REPO_ARCH="sbsa" ;; \
+        amd64) \
+            CUDA_REPO_ARCH="x86_64" \
+            CUDA_KEYRING_SHA256="d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba" ;; \
+        arm64) \
+            CUDA_REPO_ARCH="sbsa" \
+            CUDA_KEYRING_SHA256="6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249" ;; \
         *) echo "Unsupported TARGETARCH: ${ARCH_DEB}" >&2; exit 1 ;; \
     esac \
     && curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${CUDA_REPO_ARCH}/cuda-keyring_1.1-1_all.deb" \
         -o /tmp/cuda-keyring_1.1-1_all.deb \
+    && echo "${CUDA_KEYRING_SHA256}  /tmp/cuda-keyring_1.1-1_all.deb" | sha256sum -c - \
     && dpkg -i /tmp/cuda-keyring_1.1-1_all.deb \
     && rm -f /tmp/cuda-keyring_1.1-1_all.deb \
     && apt-get update \
@@ -50,14 +57,23 @@ RUN bash -euo pipefail -c '\
         "cuda-nvdisasm-${CUDA_PKG_VER}" \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*'
 
-# 2. Python Gate-1 verification virtualenv
+# 2. Pinned Python Gate-1 verification virtualenv + non-root cudabox user (uid 10001)
 COPY docker/requirements-gate1.txt /tmp/requirements-gate1.txt
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements-gate1.txt \
-    && rm -f /tmp/requirements-gate1.txt
+RUN groupadd --gid 10001 cudabox \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash cudabox \
+    && python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir pip==26.3.1 \
+    && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/requirements-gate1.txt \
+    && rm -f /tmp/requirements-gate1.txt \
+    && chown -R cudabox:cudabox /opt/venv \
+    && chmod -R a+rX /opt/venv \
+    && chmod a+w /opt/venv/bin /opt/venv/lib/python*/site-packages \
+    && mkdir -p /workspace \
+    && chown cudabox:cudabox /workspace
 
-# 3. Build-time CPU-only offline smoke verification (ZERO GPU / ZERO /dev/nvidia*)
+USER cudabox
+
+# 3. Build-time non-root CPU-only offline smoke verification (ZERO GPU / ZERO /dev/nvidia*)
 #    (a) Verify nvcc offline .cubin compilation for sm_90a, sm_100a, sm_103a + SASS + res-usage
 #    (b) Verify host C++20 shared library compilation with g++ and ctypes invocation
 RUN bash -euo pipefail -c '\

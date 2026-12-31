@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Surgical SGLang patch spec factory for GLM-5.4 fused looped-Transformer pass on CUDA."""
+"""Surgical SGLang patch spec factory for GLM-5.4 fused looped-Transformer pass on CUDA.
+
+Gate-1 Scope Notice:
+  This module provides the Gate-1 kill-switch framework, CUDA Graph capture guard
+  enforcement (CG-01..CG-05), fail-closed version/signature/SHA-256 verification
+  plumbing, and a CPU NumPy reference handler (`glm_loop_fused_pass_patched`).
+  Binding live upstream SGLang module hooks (`sglang.srt.models.*`) to compiled
+  `.cubin` device kernels is deferred to Gate-2 once target SGLang container
+  versions and function signatures are locked on physical NVIDIA Brev silicon.
+"""
 
 from __future__ import annotations
 
@@ -94,6 +103,12 @@ def build_glm_loop_patch_spec(
     require_explicit_stream: bool = False,
     supported_arches: frozenset[str] = SUPPORTED_CUDA_ARCHES,
     native_fp4_arches: frozenset[str] = NATIVE_FP4_ARCHES,
+    expected_package: str | None = None,
+    min_version: str | None = None,
+    max_version: str | None = None,
+    expected_params: tuple[str, ...] | None = None,
+    target_sha256: str | None = None,
+    version_resolver: Callable[[str], str | None] | None = None,
 ) -> PatchSpec:
     """Create a PatchSpec binding glm_loop_fused_pass onto a target module or object."""
     guard = CudaGraphGuard(
@@ -113,4 +128,10 @@ def build_glm_loop_patch_spec(
         precondition_check=precondition_check,
         cuda_graph_guard=guard,
         guard_context_extractor=_extract_glm_loop_guard_context,
+        expected_package=expected_package,
+        min_version=min_version,
+        max_version=max_version,
+        expected_params=expected_params,
+        target_sha256=target_sha256,
+        version_resolver=version_resolver,
     )

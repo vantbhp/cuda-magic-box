@@ -12,6 +12,11 @@
 
 namespace {
 
+template <typename T>
+inline bool is_aligned_16(const T* ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) & static_cast<uintptr_t>(0xFu)) == 0u;
+}
+
 inline float apply_engram_elem_transform_cpu(
     float val,
     bool has_row_scale,
@@ -221,7 +226,7 @@ void cmb_cpu_engram_hbm_gather(
     uint32_t use_prehashed,
     uint32_t aligned_16) {
     (void)aligned_16;
-    if (hidden_dim == 0u) {
+    if (hidden_dim == 0u || out_bf16 == nullptr) {
         return;
     }
 
@@ -231,26 +236,36 @@ void cmb_cpu_engram_hbm_gather(
 
         bool owns_row = false;
         uint64_t local_row = 0ULL;
-        if (local_table_rows > 0ULL && shard_count > 0u) {
-            const uint64_t total_rows =
-                (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW))
-                    ? (local_table_rows * static_cast<uint64_t>(shard_count))
-                    : local_table_rows;
-            const uint64_t raw_key = token_keys[token_idx];
-            const uint64_t global_row =
-                (use_prehashed != 0u)
-                    ? raw_key
-                    : (cmb::splitmix64(raw_key ^ hash_salt) % total_rows);
-
-            if (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW)) {
-                const uint64_t row_start = local_table_rows * static_cast<uint64_t>(shard_rank);
-                const uint64_t row_end = row_start + local_table_rows;
-                if (global_row >= row_start && global_row < row_end) {
-                    owns_row = true;
-                    local_row = global_row - row_start;
+        if (local_table_rows > 0ULL && shard_count > 0u && token_keys != nullptr &&
+            table_bytes != nullptr) {
+            const bool is_row_shard =
+                (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW));
+            bool shard_bounds_valid = true;
+            uint64_t total_rows = local_table_rows;
+            if (is_row_shard) {
+                const uint64_t sc64 = static_cast<uint64_t>(shard_count);
+                constexpr uint64_t kMaxU64 = ~static_cast<uint64_t>(0ULL);
+                if (shard_rank >= shard_count || local_table_rows > (kMaxU64 / sc64)) {
+                    shard_bounds_valid = false;
+                } else {
+                    total_rows = local_table_rows * sc64;
                 }
-            } else {
-                if (global_row < local_table_rows) {
+            }
+            if (shard_bounds_valid && total_rows > 0ULL) {
+                const uint64_t raw_key = token_keys[token_idx];
+                const uint64_t global_row =
+                    (use_prehashed != 0u)
+                        ? raw_key
+                        : (cmb::splitmix64(raw_key ^ hash_salt) % total_rows);
+
+                if (is_row_shard) {
+                    const uint64_t row_start =
+                        local_table_rows * static_cast<uint64_t>(shard_rank);
+                    if (global_row >= row_start && (global_row - row_start) < local_table_rows) {
+                        owns_row = true;
+                        local_row = global_row - row_start;
+                    }
+                } else if (global_row < local_table_rows) {
                     owns_row = true;
                     local_row = global_row;
                 }
@@ -325,11 +340,16 @@ void cmb_cpu_glm_loop_fused_pass_bf16(
     uint32_t hidden_dim,
     float eps,
     uint32_t aligned_16) {
-    if (hidden_dim == 0u) {
+    if (hidden_dim == 0u || x1_bf16 == nullptr || x2_bf16 == nullptr || out_bf16 == nullptr) {
         return;
     }
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 7u) == 0u);
+    const bool base_ptrs_aligned = is_aligned_16(x1_bf16) && is_aligned_16(x2_bf16) &&
+                                   is_aligned_16(out_bf16) &&
+                                   (norm_weight == nullptr || is_aligned_16(norm_weight));
+    const bool vec_aligned =
+        (aligned_16 != 0u) && ((hidden_dim & 7u) == 0u) && base_ptrs_aligned &&
+        (kv_cache_bf16 == nullptr || is_aligned_16(kv_cache_bf16));
     std::vector<float> blended(hidden_dim);
 
     for (uint32_t token_id = 0u; token_id < num_tokens; ++token_id) {
@@ -409,11 +429,17 @@ void cmb_cpu_glm_loop_fused_pass_mxfp4(
     uint32_t hidden_dim,
     float eps,
     uint32_t aligned_16) {
-    if (hidden_dim == 0u) {
+    if (hidden_dim == 0u || x1_fp4 == nullptr || x1_e8m0_scales == nullptr || x2_fp4 == nullptr ||
+        x2_e8m0_scales == nullptr || out_bf16 == nullptr) {
         return;
     }
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u);
+    const bool base_ptrs_aligned = is_aligned_16(x1_fp4) && is_aligned_16(x2_fp4) &&
+                                   is_aligned_16(out_bf16) &&
+                                   (norm_weight == nullptr || is_aligned_16(norm_weight));
+    const bool vec_aligned =
+        (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u) && base_ptrs_aligned &&
+        (kv_cache_bf16 == nullptr || is_aligned_16(kv_cache_bf16));
     const uint64_t packed_row_bytes = static_cast<uint64_t>((hidden_dim + 1u) >> 1u);
     const uint64_t scales_per_row = static_cast<uint64_t>((hidden_dim + 31u) >> 5u);
     std::vector<float> blended(hidden_dim);
@@ -513,11 +539,17 @@ void cmb_cpu_glm_loop_fused_pass_nvfp4(
     uint32_t hidden_dim,
     float eps,
     uint32_t aligned_16) {
-    if (hidden_dim == 0u) {
+    if (hidden_dim == 0u || x1_fp4 == nullptr || x1_e4m3_scales == nullptr || x2_fp4 == nullptr ||
+        x2_e4m3_scales == nullptr || out_bf16 == nullptr) {
         return;
     }
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u);
+    const bool base_ptrs_aligned = is_aligned_16(x1_fp4) && is_aligned_16(x2_fp4) &&
+                                   is_aligned_16(out_bf16) &&
+                                   (norm_weight == nullptr || is_aligned_16(norm_weight));
+    const bool vec_aligned =
+        (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u) && base_ptrs_aligned &&
+        (kv_cache_bf16 == nullptr || is_aligned_16(kv_cache_bf16));
     const uint64_t packed_row_bytes = static_cast<uint64_t>((hidden_dim + 1u) >> 1u);
     const uint64_t scales_per_row = static_cast<uint64_t>((hidden_dim + 15u) >> 4u);
     std::vector<float> blended(hidden_dim);

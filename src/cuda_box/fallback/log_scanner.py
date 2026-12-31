@@ -208,12 +208,27 @@ _NEGATIVE_RULES: tuple[_NegativeRule, ...] = (
     ),
 )
 
+# Lines that merely echo CLI flags or ServerArgs configuration MUST NOT count as
+# confirmed runtime backend initialization hits.
+_ARGV_OR_CONFIG_ECHO_RE: re.Pattern[str] = re.compile(
+    r"(?:sglang\.launch_server\b"
+    r"|\bServerArgs\s*\("
+    r"|\bNamespace\s*\("
+    r"|\b(?:argv|cmdline|command\s+line)\s*[:=]"
+    r"|--(?:attention-backend|fp8-gemm-backend|fp4-gemm-backend|moe-runner-backend"
+    r"|cuda-graph-max-bs|quantization)\b)",
+    re.IGNORECASE,
+)
+
 _POSITIVE_ENGINE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("flashinfer", re.compile(r"\bflashinfer(?:_(?:cutlass|trtllm))?\b", re.IGNORECASE)),
     ("deepgemm", re.compile(r"\bdeep_?gemm\b", re.IGNORECASE)),
     ("fa3", re.compile(r"\b(?:fa3|flash[\s_-]?attn(?:ention)?[\s_-]?3)\b", re.IGNORECASE)),
     ("trtllm_mla", re.compile(r"\btrtllm[\s_-]mla\b", re.IGNORECASE)),
-    ("cuda_graph", re.compile(r"\bcuda[\s_-]graphs?\b", re.IGNORECASE)),
+    (
+        "cuda_graph",
+        re.compile(r"\bcuda[\s_-]graphs?(?![\s_-]*max[\s_-]*bs)\b", re.IGNORECASE),
+    ),
 )
 
 _MAX_EXCERPT_LEN = 240
@@ -253,6 +268,11 @@ def scan_sglang_log(log_text: str, min_backend_hits: int = 0) -> LogAuditReport:
             findings.extend(line_negatives)
             # Anti-false-positive gate: NEVER credit positive backend confirmation on a
             # line that also matched any negative fallback/warning rule.
+            continue
+
+        # Anti-argv-echo gate: never credit CLI flags or ServerArgs repr echoes as
+        # confirmed runtime backend initialization.
+        if _ARGV_OR_CONFIG_ECHO_RE.search(raw_line):
             continue
 
         for engine_name, pattern in _POSITIVE_ENGINE_PATTERNS:

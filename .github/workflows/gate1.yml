@@ -10,10 +10,51 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: gate1-cuda-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  lint-security:
+    name: "1. Lint, Lockfile & Secret Security"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify uv.lock integrity & sync dev dependencies
+        run: |
+          uv lock --check
+          uv sync --python 3.12 --locked --extra dev
+
+      - name: Run static hygiene checks
+        run: |
+          uv run ruff check src/ scripts/ tests/
+          uv run mypy --strict src/ scripts/
+          uv run python scripts/anti_mockup_check.py
+          uv run python scripts/check_spdx.py
+
   gate1-offline-cuda:
-    name: CUDA 12.9 Offline Cross-Compile & SASS Audit (sm_90a / sm_100a / sm_103a)
-    runs-on: ubuntu-latest
+    name: "2. CUDA 12.9 Offline Cross-Compile & SASS Audit (sm_90a / sm_100a / sm_103a)"
+    runs-on: ubuntu-24.04
+    needs: [lint-security]
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -36,18 +77,66 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: cuda-magic-box:cuda-offline
-          cache-from: type=gha,scope=cuda-offline-12.9
-          cache-to: type=gha,mode=min,scope=cuda-offline-12.9
+          cache-from: type=gha,scope=cuda-offline-12.9-v2
+          cache-to: type=gha,mode=min,scope=cuda-offline-12.9-v2
 
-      - name: Run Gate-1 offline verification suite (CPU-only, zero /dev/nvidia*)
+      - name: Run Gate-1 offline verification suite (non-root, CPU-only, zero /dev/nvidia*)
         run: |
           docker run --rm --platform linux/amd64 \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
             -v "${{ github.workspace }}:/workspace" \
             -w /workspace \
             -e CI=true \
             -e GIT_SHA="${{ github.sha }}" \
             cuda-magic-box:cuda-offline \
             bash ./scripts/run_gate1.sh
+
+      - name: Generate SHA-256 Gate-1 attestation manifest
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path(".")
+          patterns = [
+              "reports/gate1_report.json",
+              "reports/gate1_summary.md",
+              "reports/pytest_junit.xml",
+              "reports/sass_audit_*.json",
+              "build/*.cubin",
+              "build/*.sass",
+              "build/*.ptxas.log",
+              "build/libcmb_cpu_parity.so",
+          ]
+          artifacts = {}
+          for pat in patterns:
+              for path in sorted(root.glob(pat)):
+                  if path.is_file():
+                      h = hashlib.sha256(path.read_bytes()).hexdigest()
+                      artifacts[path.as_posix()] = {"sha256": h, "bytes": path.stat().st_size}
+
+          attestation = {
+              "schema_version": "1.0",
+              "predicate_type": "https://github.com/vantbhp/cuda-magic-box/attestations/gate1/v1",
+              "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+              "repository": os.environ.get("GITHUB_REPOSITORY", "vantbhp/cuda-magic-box"),
+              "git_sha": os.environ.get("GITHUB_SHA", "unknown"),
+              "git_ref": os.environ.get("GITHUB_REF", "unknown"),
+              "workflow": os.environ.get("GITHUB_WORKFLOW", "Gate-1 Offline CUDA CI"),
+              "run_id": os.environ.get("GITHUB_RUN_ID", "0"),
+              "artifact_count": len(artifacts),
+              "artifacts": artifacts,
+          }
+          out_path = Path("reports/gate1_attestation.json")
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_text(json.dumps(attestation, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote {out_path} with {len(artifacts)} SHA-256 artifact digests.")
+          PY
 
       - name: Publish Gate-1 summary to GitHub Step Summary
         if: always()
@@ -58,15 +147,17 @@ jobs:
             printf '### Gate-1 Summary Unavailable\n\nContainer exited before Stage 7 emitted `reports/gate1_summary.md`.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload Gate-1 reports and compiled CUBIN/SASS artifacts
+      - name: Upload Gate-1 reports, attestation & compiled CUBIN/SASS artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: gate1-cuda-12.9-artifacts
+          retention-days: 90
           if-no-files-found: warn
           path: |
             reports/gate1_report.json
             reports/gate1_summary.md
+            reports/gate1_attestation.json
             reports/pytest_junit.xml
             reports/sass_audit_*.json
             build/*.cubin

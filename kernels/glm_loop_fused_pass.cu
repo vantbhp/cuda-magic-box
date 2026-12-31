@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Fused GLM-5.4 Looped Transformer residual-blend + RMSNorm + Hybrid KV cache pass
-// (v0.1.0-gate1, RT-02, RT-08, RT-10).
+// (v0.1.1-gate1, RT-02, RT-08, RT-10).
 // Three __launch_bounds__(256, 2) entrypoints: BF16, MXFP4 (E8M0, block=32),
 // and NVFP4 (E4M3 + FP32 global_scale, block=16).
 // Exact 32 B static SMEM (__shared__ float s_warp_sq[8]), 1 single __syncthreads(),
-// Warp32 shuffle reduction, ZERO dynamic/indexed local arrays, no pointer-to-integer casts.
+// Warp32 shuffle reduction, ZERO dynamic/indexed local arrays, blockDim.x==256
+// guard, and 16-byte pointer alignment guards preserving global address space (SASS-05).
 
 #include <cstdint>
 
 #include "include/cmb_math_core.hpp"
 
 namespace {
+
+template <typename T>
+__device__ __forceinline__ bool is_aligned_16(const T* ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) & static_cast<uintptr_t>(0xFu)) == 0u;
+}
 
 __device__ __forceinline__ float block_reduce_sum_sq(
     float local_sq,
@@ -159,8 +165,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_bf16(
     uint32_t aligned_16) {
     __shared__ float s_warp_sq[8];
 
+    if (blockDim.x != 256u) {
+        return;
+    }
+
     const uint32_t token_id = blockIdx.x;
-    if (token_id >= num_tokens || hidden_dim == 0u) {
+    if (token_id >= num_tokens || hidden_dim == 0u || x1_bf16 == nullptr || x2_bf16 == nullptr ||
+        out_bf16 == nullptr) {
         return;
     }
 
@@ -170,7 +181,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_bf16(
         (kv_cache_bf16 != nullptr) && (kv_reuse_mask == nullptr || kv_reuse_mask[token_id] == 0u);
     const uint64_t row_off = static_cast<uint64_t>(token_id) * static_cast<uint64_t>(hidden_dim);
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 7u) == 0u);
+    const bool ptrs_aligned = is_aligned_16(x1_bf16) && is_aligned_16(x2_bf16) &&
+                              is_aligned_16(out_bf16) &&
+                              (norm_weight == nullptr || is_aligned_16(norm_weight)) &&
+                              (!write_kv || is_aligned_16(kv_cache_bf16));
+    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 7u) == 0u) && ptrs_aligned;
     const bool use_reg_cache = vec_aligned && (hidden_dim <= 6144u);
 
     // Explicit named registers for D <= 6144 (3 vector strides x 8 elems = 24 floats, ZERO arrays)
@@ -314,8 +329,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_mxfp4(
     uint32_t aligned_16) {
     __shared__ float s_warp_sq[8];
 
+    if (blockDim.x != 256u) {
+        return;
+    }
+
     const uint32_t token_id = blockIdx.x;
-    if (token_id >= num_tokens || hidden_dim == 0u) {
+    if (token_id >= num_tokens || hidden_dim == 0u || x1_fp4 == nullptr ||
+        x1_e8m0_scales == nullptr || x2_fp4 == nullptr || x2_e8m0_scales == nullptr ||
+        out_bf16 == nullptr) {
         return;
     }
 
@@ -329,7 +350,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_mxfp4(
     const uint64_t scales_per_row = static_cast<uint64_t>((hidden_dim + 31u) >> 5u);
     const uint64_t scale_row_off = static_cast<uint64_t>(token_id) * scales_per_row;
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u);
+    const bool ptrs_aligned = is_aligned_16(x1_fp4) && is_aligned_16(x2_fp4) &&
+                              is_aligned_16(out_bf16) &&
+                              (norm_weight == nullptr || is_aligned_16(norm_weight)) &&
+                              (!write_kv || is_aligned_16(kv_cache_bf16));
+    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u) && ptrs_aligned;
     const bool use_reg_cache = vec_aligned && (hidden_dim <= 8192u);
 
     // Explicit named registers b0..b7 (32 floats = 1 full 32-elem MXFP4 block per thread)
@@ -514,8 +539,14 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_nvfp4(
     uint32_t aligned_16) {
     __shared__ float s_warp_sq[8];
 
+    if (blockDim.x != 256u) {
+        return;
+    }
+
     const uint32_t token_id = blockIdx.x;
-    if (token_id >= num_tokens || hidden_dim == 0u) {
+    if (token_id >= num_tokens || hidden_dim == 0u || x1_fp4 == nullptr ||
+        x1_e4m3_scales == nullptr || x2_fp4 == nullptr || x2_e4m3_scales == nullptr ||
+        out_bf16 == nullptr) {
         return;
     }
 
@@ -529,7 +560,11 @@ extern "C" __global__ __launch_bounds__(256, 2) void glm_loop_fused_pass_nvfp4(
     const uint64_t scales_per_row = static_cast<uint64_t>((hidden_dim + 15u) >> 4u);
     const uint64_t scale_row_off = static_cast<uint64_t>(token_id) * scales_per_row;
 
-    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u);
+    const bool ptrs_aligned = is_aligned_16(x1_fp4) && is_aligned_16(x2_fp4) &&
+                              is_aligned_16(out_bf16) &&
+                              (norm_weight == nullptr || is_aligned_16(norm_weight)) &&
+                              (!write_kv || is_aligned_16(kv_cache_bf16));
+    const bool vec_aligned = (aligned_16 != 0u) && ((hidden_dim & 31u) == 0u) && ptrs_aligned;
     const bool use_reg_cache = vec_aligned && (hidden_dim <= 8192u);
 
     float4 b0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);

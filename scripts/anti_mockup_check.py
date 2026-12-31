@@ -53,10 +53,14 @@ SCAN_DIRS: tuple[str, ...] = (
     "kernels",
     "configs",
     "docs",
+    "docker",
+    ".github",
 )
 SCAN_FILES: tuple[str, ...] = (
     "README.md",
-    "docker/Dockerfile.cuda-offline",
+    "CHANGELOG.md",
+    "pyproject.toml",
+    ".gitleaks.toml",
 )
 
 # Build forbidden tokens dynamically so this file stays clean under self-scan.
@@ -212,7 +216,7 @@ def run_anti_mockup_check(root: Path) -> tuple[int, list[Violation]]:
         lines = text.splitlines()
 
         is_test_py = path.suffix == ".py" and rel_path.startswith("tests/")
-        is_public_doc = rel_path == "README.md" or rel_path.startswith("docs/")
+        is_public_doc = rel_path in ("README.md", "CHANGELOG.md") or rel_path.startswith("docs/")
 
         for line_no, line in enumerate(lines, start=1):
             for rule, pattern in PLACEHOLDER_PATTERNS:

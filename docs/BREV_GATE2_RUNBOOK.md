@@ -1,6 +1,6 @@
 # NVIDIA Brev Gate-2 Bare-Metal Validation Runbook (`$0` Pre-Flight -> `1× H100` -> `2×/4×` Fabric -> `8× B300`)
 
-This runbook governs the cost-tiered transition of **cuda-magic-box** (`v0.1.0-gate1`) from **Gate 1 (CPU-only CUDA 12.9 offline CI)** to **Gate 2 (physical NVIDIA Hopper & Blackwell silicon on NVIDIA Brev)** for multi-model agentic inference powering Flamo.
+This runbook governs the cost-tiered transition of **cuda-magic-box** (`v0.1.1-gate1`) from **Gate 1 (CPU-only CUDA 12.9 offline CI)** to **Gate 2 (physical NVIDIA Hopper & Blackwell silicon on NVIDIA Brev)** for multi-model agentic inference powering Flamo.
 
 > **Fail-Fast Spend Discipline:** Complete all Gate 1 offline checks, stack planning, and deployment emission locally at `$0` GPU spend before launching any billed NVIDIA Brev instance. Always run `--load-format dummy` and kernel/fabric checks before downloading multi-hundred-GB checkpoints, and terminate instances immediately after archiving raw telemetry artifacts off-instance.
 

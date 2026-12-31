@@ -738,3 +738,102 @@ def test_nvfp4_e4m3_nan_poisoning_when_global_scale_is_zero(
     assert np.all(np.isnan(got)), (
         f"NVFP4 E4M3={nan_code:#04x} with global_scale=0.0 failed to poison output (D={hidden_dim})"
     )
+
+
+def test_engram_uint64_overflow_and_zero_shard_guard(bridge: CpuParityBridge) -> None:
+    """Verify ROW shard uint64_t overflow and invalid shard params safely return zeroed output."""
+    hidden_dim = 16
+    tbl = np.zeros((2, hidden_dim * 2), dtype=np.uint8)
+    keys = np.array([1, 2, 3], dtype=np.uint64)
+
+    # local_table_rows * shard_count would overflow uint64_t to 0 -> must NOT divide by zero!
+    out_overflow = bridge.engram_hbm_gather(
+        table_bytes=tbl,
+        token_keys=keys,
+        hidden_dim=hidden_dim,
+        local_table_rows=1 << 63,
+        dtype_mode=DtypeMode.BF16,
+        shard_mode=ShardMode.ROW,
+        shard_rank=0,
+        shard_count=2,
+        use_prehashed=False,
+        aligned_16=True,
+    )
+    assert np.all(out_overflow == 0)
+
+    # shard_rank >= shard_count or shard_count == 0 -> must return zeros safely
+    out_bad_rank = bridge.engram_hbm_gather(
+        table_bytes=tbl,
+        token_keys=keys,
+        hidden_dim=hidden_dim,
+        local_table_rows=2,
+        dtype_mode=DtypeMode.BF16,
+        shard_mode=ShardMode.ROW,
+        shard_rank=2,
+        shard_count=2,
+        use_prehashed=False,
+    )
+    assert np.all(out_bad_rank == 0)
+
+
+def test_parity_bridge_validates_numpy_dtypes_and_sizes(bridge: CpuParityBridge) -> None:
+    """Truncated or wrong-dtype NumPy arrays must be rejected before calling into C++."""
+    with pytest.raises(ValueError, match="table_bytes too small"):
+        bridge.engram_hbm_gather(
+            table_bytes=np.zeros((1, 4), dtype=np.uint8),
+            token_keys=np.array([0], dtype=np.uint64),
+            hidden_dim=16,
+            local_table_rows=4,
+            dtype_mode=DtypeMode.BF16,
+        )
+
+    with pytest.raises(ValueError, match="dtype"):
+        bridge.glm_loop_fused_pass_bf16(
+            np.zeros((2, 16), dtype=np.float32),  # type: ignore[arg-type]
+            np.zeros((2, 16), dtype=np.uint16),
+        )
+
+    with pytest.raises(ValueError, match="norm_weight"):
+        bridge.glm_loop_fused_pass_bf16(
+            np.zeros((2, 16), dtype=np.uint16),
+            np.zeros((2, 16), dtype=np.uint16),
+            norm_weight=np.ones((8,), dtype=np.float32),
+        )
+
+    with pytest.raises(ValueError, match="x1_e8m0_scales"):
+        bridge.glm_loop_fused_pass_mxfp4(
+            np.zeros((2, 16), dtype=np.uint8),
+            np.zeros((2, 4), dtype=np.uint8),  # expected (2, 1)
+            np.zeros((2, 16), dtype=np.uint8),
+            np.zeros((2, 1), dtype=np.uint8),
+            hidden_dim=32,
+        )
+
+
+def test_silicon_parity_harness_dry_run() -> None:
+    """Gate-2 silicon parity harness runs cleanly in --dry-run mode on CPU hosts."""
+    import importlib.util
+    import json
+    import sys
+    from pathlib import Path
+
+    harness_path = Path(__file__).resolve().parent.parent / "scripts" / "run_silicon_parity_harness.py"
+    assert harness_path.is_file()
+    spec = importlib.util.spec_from_file_location("cmb_silicon_harness_test", harness_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    rc, report = mod.run_harness(
+        arch=mod.SmArch.SM_90A,
+        build_dir=Path(__file__).resolve().parent.parent / "build",
+        dry_run=True,
+    )
+    assert rc == 0
+    assert report["status"] == "DRY_RUN_READY"
+    assert report["cpu_reference_shapes"]["engram_fp8_silu"] == [4, 256]
+    assert report["cpu_reference_shapes"]["glm_bf16"] == [4, 256]
+    assert report["cpu_reference_shapes"]["glm_mxfp4"] == [4, 256]
+    assert report["cpu_reference_shapes"]["glm_nvfp4"] == [4, 256]
+    assert json.loads(json.dumps(report))["arch"] == "sm_90a"

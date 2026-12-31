@@ -15,6 +15,7 @@ from typing import Literal
 from cuda_box.fallback.backend_auditor import audit_stack_backends
 from cuda_box.hardware.mig import MigSliceRequest, solve_mig_placement
 from cuda_box.hardware.profiles import HardwareProfile, get_hardware_profile
+from cuda_box.planner.calculator import compute_vm_private_overhead_gib
 from cuda_box.planner.schema import (
     AiVmSpec,
     CudaSKU,
@@ -78,6 +79,11 @@ class _LiveHostProbe:
     mig_enabled_gpus: frozenset[int] | None
     persistence_disabled_gpus: tuple[int, ...]
     fabricmanager_state: str | None
+    detected_gpu_names: tuple[str, ...] = ()
+    is_h100_pcie_non_nvswitch: bool = False
+    nvlink_degraded_count: int | None = None
+    mig_instances_by_gpu: dict[int, tuple[str, ...]] | None = None
+    mps_active_clients: int | None = None
 
 
 def parse_driver_version(raw: str) -> tuple[int, ...] | None:
@@ -131,9 +137,40 @@ def _infer_sku_from_gpu_name(gpu_name: str) -> CudaSKU | None:
         return CudaSKU.H200_SXM
     if "H100" in upper and "NVL" in upper:
         return CudaSKU.H100_NVL
+    # Distinguish NVIDIA H100 PCIe (80GB PCIe, no NVSwitch) from H100 SXM5.
+    if "H100" in upper and "PCIE" in upper:
+        return None
     if "H100" in upper:
         return CudaSKU.H100_SXM
     return None
+
+
+def _parse_nvlink_degraded_count(nvlink_status_text: str) -> int | None:
+    """Parse `nvidia-smi nvlink --status` output; return degraded link count or None if no NVLink."""
+    link_lines = [
+        line.strip()
+        for line in nvlink_status_text.splitlines()
+        if re.match(r"^Link\s+\d+\s*:", line.strip(), re.IGNORECASE)
+    ]
+    if not link_lines:
+        return None
+    degraded = 0
+    for line in link_lines:
+        lower = line.lower()
+        if "<inactive>" in lower or "inactive" in lower or "down" in lower or "error" in lower:
+            degraded += 1
+    return degraded
+
+
+def _parse_mig_lgi_output(lgi_text: str) -> dict[int, tuple[str, ...]]:
+    """Parse `nvidia-smi mig -lgi` output into `{gpu_index: (profile_name, ...)}`."""
+    by_gpu: dict[int, list[str]] = {}
+    row_re = re.compile(r"^\|\s*(\d+)\s+MIG\s+(\S+)\s+\d+\s+\d+\s+\d+:\d+\s*\|$")
+    for raw_line in lgi_text.splitlines():
+        m = row_re.match(raw_line.strip())
+        if m is not None:
+            by_gpu.setdefault(int(m.group(1)), []).append(m.group(2))
+    return {gpu: tuple(profiles) for gpu, profiles in by_gpu.items()}
 
 
 def _probe_live_host() -> _LiveHostProbe:
@@ -150,10 +187,15 @@ def _probe_live_host() -> _LiveHostProbe:
 
     gpu_count = 0
     detected_sku: CudaSKU | None = None
+    detected_gpu_names: list[str] = []
+    is_h100_pcie = False
     driver_version: str | None = None
     mig_enabled: set[int] = set()
     mig_known = False
     persistence_disabled: list[int] = []
+    nvlink_degraded_count: int | None = None
+    mig_instances_by_gpu: dict[int, tuple[str, ...]] | None = None
+    mps_active_clients: int | None = None
 
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is not None:
@@ -176,8 +218,13 @@ def _probe_live_host() -> _LiveHostProbe:
                     cols = [col.strip() for col in row.split(",")]
                     if len(cols) >= 5:
                         gpu_idx = int(cols[0]) if cols[0].isdigit() else idx_fallback
+                        gpu_name = cols[1]
+                        detected_gpu_names.append(gpu_name)
+                        upper_name = gpu_name.upper()
+                        if "H100" in upper_name and "PCIE" in upper_name and "NVL" not in upper_name:
+                            is_h100_pcie = True
                         if detected_sku is None:
-                            detected_sku = _infer_sku_from_gpu_name(cols[1])
+                            detected_sku = _infer_sku_from_gpu_name(gpu_name)
                         if driver_version is None and cols[2]:
                             driver_version = cols[2]
                         mig_col = cols[3].lower()
@@ -187,6 +234,53 @@ def _probe_live_host() -> _LiveHostProbe:
                                 mig_enabled.add(gpu_idx)
                         if cols[4].lower() == "disabled":
                             persistence_disabled.append(gpu_idx)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        # Probe live NVLink status for DOC-08 on real hosts.
+        try:
+            nvlink_proc = subprocess.run(
+                [nvidia_smi, "nvlink", "--status"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if nvlink_proc.returncode == 0:
+                nvlink_degraded_count = _parse_nvlink_degraded_count(nvlink_proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        # Probe live MIG GPU instances for DOC-03 on real hosts.
+        if mig_enabled:
+            try:
+                lgi_proc = subprocess.run(
+                    [nvidia_smi, "mig", "-lgi"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if lgi_proc.returncode == 0:
+                    mig_instances_by_gpu = _parse_mig_lgi_output(lgi_proc.stdout)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    # Probe live NVIDIA MPS daemon server list when control binary is present.
+    mps_ctrl = shutil.which("nvidia-cuda-mps-control")
+    if mps_ctrl is not None:
+        try:
+            mps_proc = subprocess.run(
+                [mps_ctrl],
+                input="get_server_list\n",
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if mps_proc.returncode == 0:
+                pids = [line.strip() for line in mps_proc.stdout.splitlines() if line.strip().isdigit()]
+                mps_active_clients = len(pids)
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -215,6 +309,11 @@ def _probe_live_host() -> _LiveHostProbe:
         mig_enabled_gpus=frozenset(mig_enabled) if mig_known else None,
         persistence_disabled_gpus=tuple(persistence_disabled),
         fabricmanager_state=fabricmanager_state,
+        detected_gpu_names=tuple(detected_gpu_names),
+        is_h100_pcie_non_nvswitch=is_h100_pcie,
+        nvlink_degraded_count=nvlink_degraded_count,
+        mig_instances_by_gpu=mig_instances_by_gpu,
+        mps_active_clients=mps_active_clients,
     )
 
 
@@ -290,6 +389,19 @@ def _check_doc01_driver(
     live_probe: _LiveHostProbe | None,
 ) -> DoctorCheck:
     if profile is None:
+        if live_probe is not None and live_probe.is_h100_pcie_non_nvswitch:
+            return DoctorCheck(
+                check_id="DOC-01",
+                status="WARN",
+                detail=(
+                    f"Detected non-NVSwitch PCIe GPU ({', '.join(live_probe.detected_gpu_names)}); "
+                    "H100 PCIe is distinct from H100_SXM (NVSwitch-4) and H100_NVL (NVLink bridge pair)."
+                ),
+                remediation=(
+                    "Use an H100_SXM, H100_NVL, H200_SXM, B200_SXM, or B300_SXM host for NVLink/NVSwitch "
+                    "multi-GPU islands, or restrict H100 PCIe nodes to single-GPU / MIG / MPS slices."
+                ),
+            )
         return DoctorCheck(
             check_id="DOC-01",
             status="WARN",
@@ -368,6 +480,17 @@ def _check_doc01_driver(
                 f"differs from stack_config.sku={stack_config.sku.value}."
             ),
             remediation="Align stack_config.sku with the target physical/mock GPU SKU.",
+        )
+
+    if live_probe is not None and live_probe.is_h100_pcie_non_nvswitch:
+        return DoctorCheck(
+            check_id="DOC-01",
+            status="FAIL" if (stack_config is not None and stack_config.sku == CudaSKU.H100_SXM) else "WARN",
+            detail=(
+                f"Host reports NVIDIA H100 PCIe ({', '.join(live_probe.detected_gpu_names)}) "
+                f"without NVSwitch, which does not match NVSwitch SKU {profile.sku.value}."
+            ),
+            remediation="Do not schedule H100_SXM NVSwitch stacks on H100 PCIe hosts.",
         )
 
     return DoctorCheck(
@@ -573,9 +696,16 @@ def _check_doc03_mig(
                     "MIG disables cross-GPU NVLink P2P and blocks whole-GPU occupancy."
                 )
         elif mig_enabled_gpus:
+            inst_summary = ""
+            if live_probe is not None and live_probe.mig_instances_by_gpu:
+                inst_parts = [
+                    f"GPU {g}:[{','.join(profs)}]"
+                    for g, profs in sorted(live_probe.mig_instances_by_gpu.items())
+                ]
+                inst_summary = f" Live MIG instances: {'; '.join(inst_parts)}."
             warns.append(
                 f"Host MIG mode enabled on GPUs {sorted(mig_enabled_gpus)}; ensure multi-GPU "
-                "NVLink P2P EXCLUSIVE workloads do not target MIG-enabled GPUs."
+                f"NVLink P2P EXCLUSIVE workloads do not target MIG-enabled GPUs.{inst_summary}"
             )
 
     if fails:
@@ -697,6 +827,7 @@ def _check_doc05_mps(
     profile: HardwareProfile | None,
     stack_config: HypervisorStackConfig | None,
     env_map: Mapping[str, str],
+    live_probe: _LiveHostProbe | None = None,
 ) -> DoctorCheck:
     fails: list[str] = []
     warns: list[str] = []
@@ -739,6 +870,14 @@ def _check_doc05_mps(
                     f"MPS active client count ({mock_clients}) exceeds full-GPU hardware limit "
                     f"({max_full})."
                 )
+
+    if live_probe is not None and live_probe.mps_active_clients is not None:
+        max_full = profile.max_mps_clients_full_gpu if profile is not None else 48
+        if live_probe.mps_active_clients > max_full:
+            fails.append(
+                f"Live MPS server count ({live_probe.mps_active_clients}) exceeds full-GPU "
+                f"hardware limit ({max_full})."
+            )
 
     if stack_config is not None and profile is not None:
         mps_domains: dict[tuple[int, str | None], list[AiVmSpec]] = {}
@@ -791,12 +930,17 @@ def _check_doc05_mps(
                             f"({domain_hbm:.2f} GiB)."
                         )
                     elif vm.mem_fraction_static is not None:
-                        max_frac = vm.mps_pinned_mem_limit_gib / domain_hbm
-                        if vm.mem_fraction_static > max_frac + 1e-6:
+                        private_overhead_gib = compute_vm_private_overhead_gib(vm)
+                        safe_max_frac = max(
+                            0.0,
+                            (vm.mps_pinned_mem_limit_gib - private_overhead_gib) / domain_hbm,
+                        )
+                        if vm.mem_fraction_static > round(safe_max_frac, 3) + 1e-6:
                             fails.append(
                                 f"VM {vm.vm_id} ({domain_label}): mem_fraction_static="
-                                f"{vm.mem_fraction_static:.3f} exceeds pinned_cap/domain_hbm="
-                                f"{max_frac:.3f} ({vm.mps_pinned_mem_limit_gib:.2f}/"
+                                f"{vm.mem_fraction_static:.3f} exceeds safe MPS ceiling "
+                                f"(pinned_cap - private_overhead)/domain_hbm={safe_max_frac:.3f} "
+                                f"(({vm.mps_pinned_mem_limit_gib:.2f} - {private_overhead_gib:.2f})/"
                                 f"{domain_hbm:.2f} GiB), risking MPS_MEM_LIMIT_OOM."
                             )
                 elif len(domain_vms) > 1:
@@ -975,6 +1119,17 @@ def _check_doc08_interconnect_and_fabric(
                 fails.append(
                     f"NVLink health check failed: {degraded_count} degraded NVLink link(s) reported."
                 )
+    elif live_probe is not None and live_probe.nvidia_ctl_present:
+        if live_probe.is_h100_pcie_non_nvswitch and node_gpu_count > 1:
+            warns.append(
+                "Detected NVIDIA H100 PCIe host without NVSwitch fabric; multi-GPU collectives "
+                "traverse PCIe instead of NVSwitch-4."
+            )
+        if live_probe.nvlink_degraded_count is not None and live_probe.nvlink_degraded_count > 0:
+            fails.append(
+                f"Live NVLink health check failed: {live_probe.nvlink_degraded_count} "
+                "inactive/degraded NVLink link(s) reported by `nvidia-smi nvlink --status`."
+            )
 
     if (
         profile is not None
@@ -1273,6 +1428,7 @@ def run_doctor(
                 profile=profile,
                 stack_config=stack_config,
                 env_map=env_map,
+                live_probe=live_probe,
             ),
             _check_doc06_debug_killers(
                 stack_config=stack_config,

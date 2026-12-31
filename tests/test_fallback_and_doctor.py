@@ -919,3 +919,76 @@ def test_dispatch_spy_wrap_context_manager_and_thread_safety() -> None:
         assert summary.fast_calls == 40
         assert summary.fallback_calls == 0
         assert summary.counts_by_backend == {"deepgemm": 20, "flashinfer": 20}
+
+
+def test_doctor_distinguishes_h100_pcie_and_probes_live_nvlink_and_mps_overhead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cuda_box import doctor as doc_mod
+
+    # 1. H100 PCIe must NOT be misclassified as H100_SXM
+    assert doc_mod._infer_sku_from_gpu_name("NVIDIA H100 PCIe") is None
+    assert doc_mod._infer_sku_from_gpu_name("NVIDIA H100 80GB HBM3") == CudaSKU.H100_SXM
+    assert doc_mod._infer_sku_from_gpu_name("NVIDIA H100 NVL") == CudaSKU.H100_NVL
+
+    # 2. Live NVLink parser & MIG lgi parser
+    nvlink_sample = "GPU 0: NVIDIA B300\n\t Link 0: 50 GB/s\n\t Link 1: <inactive>\n"
+    assert doc_mod._parse_nvlink_degraded_count(nvlink_sample) == 1
+    lgi_sample = "|   0  MIG 4g.40gb         5        1          0:4     |\n"
+    assert doc_mod._parse_mig_lgi_output(lgi_sample) == {0: ("4g.40gb",)}
+
+    # 3. Live host DOC-08 fails when live probe reports degraded NVLinks
+    fake_probe = doc_mod._LiveHostProbe(
+        nvidia_ctl_present=True,
+        gpu_count=8,
+        detected_sku=CudaSKU.H200_SXM,
+        driver_version="580.82.07",
+        mig_enabled_gpus=frozenset(),
+        persistence_disabled_gpus=(),
+        fabricmanager_state="active",
+        detected_gpu_names=("NVIDIA H200",),
+        is_h100_pcie_non_nvswitch=False,
+        nvlink_degraded_count=2,
+        mig_instances_by_gpu=None,
+        mps_active_clients=0,
+    )
+    monkeypatch.setattr(doc_mod, "_probe_live_host", lambda: fake_probe)
+    live_rep = run_doctor(mock_topology=None, env={})
+    assert _check_map(live_rep)["DOC-08"].status == "FAIL"
+    assert "inactive/degraded NVLink" in _check_map(live_rep)["DOC-08"].detail
+
+    # 4. DOC-05 subtracts private_overhead_gib from MPS mem_fraction_static ceiling
+    mps_borderline_stack = HypervisorStackConfig(
+        stack_name="doc05-overhead",
+        sku=CudaSKU.H200_SXM,
+        node_gpu_count=1,
+        vms=(
+            _make_vm(
+                vm_id="mps_ov",
+                partition_mode=PartitionMode.MPS,
+                gpu_indices=(0,),
+                mps_active_thread_pct=50.0,
+                mps_pinned_mem_limit_gib=40.0,
+                mem_fraction_static=0.284,  # <= 40/140.4 (0.285), but > (40 - overhead)/140.4!
+                cuda_graph_max_bs=64,
+                workload=_make_workload(weight_dtype=QuantFormat.AWQ_INT4),
+            ),
+        ),
+    )
+    rep_mps = run_doctor(mock_topology="h200", stack_config=mps_borderline_stack, env={})
+    assert _check_map(rep_mps)["DOC-05"].status == "FAIL"
+
+
+def test_log_scanner_ignores_cli_argv_echo_lines_for_positive_confirmation() -> None:
+    argv_only_log = "\n".join(
+        [
+            "INFO launch: python3 -m sglang.launch_server --attention-backend fa3 --fp8-gemm-backend deep_gemm --cuda-graph-max-bs 64",
+            "INFO args: ServerArgs(attention_backend='trtllm_mla', moe_runner_backend='flashinfer_cutlass', cuda_graph_max_bs=64)",
+            "INFO argv=['--attention-backend', 'flashinfer', '--fp4-gemm-backend', 'flashinfer_cutlass']",
+        ]
+    )
+    rep = scan_sglang_log(argv_only_log, min_backend_hits=1)
+    assert rep.fallback_count == 0
+    assert rep.backend_confirmed_hits == 0
+    assert rep.positive_confirmation_passed is False
+    assert rep.passed is False

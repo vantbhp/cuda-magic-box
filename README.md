@@ -3,7 +3,7 @@
 [![Gate-1 Offline CUDA CI](https://github.com/vantbhp/cuda-magic-box/actions/workflows/gate1.yml/badge.svg)](https://github.com/vantbhp/cuda-magic-box/actions/workflows/gate1.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Stage: v0.1.0-gate1](https://img.shields.io/badge/Stage-v0.1.0--gate1-2E7D32.svg)](docs/BREV_GATE2_RUNBOOK.md)
+[![Stage: v0.1.1-gate1](https://img.shields.io/badge/Stage-v0.1.1--gate1-2E7D32.svg)](docs/BREV_GATE2_RUNBOOK.md)
 
 **VMware for AI Inference — Mixed-Quantization GPU Hypervisor, Surgical SGLang/FlashInfer/DeepGEMM Patch Kit & Offline Gate-1 CUDA Verifier for NVIDIA Hopper & Blackwell (`sm_90a` / `sm_100a` / `sm_103a`).**
 
@@ -27,7 +27,7 @@ We enforce strict empirical separation between offline CUDA toolchain verificati
 
 | Verification Gate | Environment | Status | What Is Verified |
 | --- | --- | --- | --- |
-| **Gate 1 — Offline CUDA 12.9 CI** | CPU-only Docker (`CUDA 12.9` `nvcc` + `cuobjdump`, zero `/dev/nvidia*`) on GitHub Actions | **Verified (`v0.1.0-gate1`)** | Real `nvcc -cubin` compilation of `engram_hbm_gather`, `glm_loop_fused_pass`, and `negative_spill_trap` to `sm_90a`, `sm_100a`, and `sm_103a` (9 `.cubin` + 9 `.ptxas.log` + 9 `.sass`); static SASS & `ptxas` audit (`SASS-01`..`SASS-05`: register budget, zero local-memory spill, occupancy, SMEM budget, vectorized `LDG.E.128` loads); negative `SASS-02` spill-trap self-test across all 3 architectures; host C++20 shared library math parity (`libcmb_cpu_parity.so`); exact 8-slot MIG solver, MPS/MPS-on-MIG accounting, HBM/KV planner & emitter across all 9 presets; backend & SGLang log fallback auditor; hardware doctor; CLI E2E; `ruff`, `mypy --strict`, SPDX & anti-mockup gates |
+| **Gate 1 — Offline CUDA 12.9 CI** | CPU-only Docker (`CUDA 12.9` `nvcc` + `cuobjdump`, zero `/dev/nvidia*`) on GitHub Actions | **Verified (`v0.1.1-gate1`)** | Real `nvcc -cubin` compilation of `engram_hbm_gather`, `glm_loop_fused_pass`, and `negative_spill_trap` to `sm_90a`, `sm_100a`, and `sm_103a` (9 `.cubin` + 9 `.ptxas.log` + 9 `.sass`); static SASS & `ptxas` audit (`SASS-01`..`SASS-05`: register budget, zero local-memory spill, occupancy, SMEM budget, vectorized `LDG.E.128` loads); negative `SASS-02` spill-trap self-test across all 3 architectures; host C++20 shared library math parity (`libcmb_cpu_parity.so`); exact 8-slot MIG solver, MPS/MPS-on-MIG accounting, HBM/KV planner, hardened emitter & `export-mesh` CLI across all 9 presets; backend & SGLang log fallback auditor; hardware doctor; CLI E2E; `ruff`, `mypy --strict`, `gitleaks`, `uv lock --check`, SPDX & anti-mockup gates |
 | **Gate 2 — NVIDIA Brev Silicon** | Tiered Brev nodes (`1× H100`/`H100 NVL` -> `2×/4×` -> `8× B300 SXM`) | **Pending** ([Runbook](docs/BREV_GATE2_RUNBOOK.md)) | Physical `.cubin` execution vs `libcmb_cpu_parity.so`, Nsight Compute (`ncu`) zero-spill hardware counters, CUDA Graph capture & replay, live `nvidia-smi mig` + MPS daemon isolation, `nccl-tests` scaling, SGLang `--load-format dummy` and real Dual-750B checkpoint telemetry |
 
 ---
@@ -70,18 +70,23 @@ cuda-box plan configs/stacks/dual_750b_8x_b300.yaml --strict
 cuda-box plan configs/stacks/dual_750b_8x_b200.yaml --strict
 cuda-box plan configs/stacks/dual_750b_8x_h200_hybrid.yaml --json
 
-# 3. Emit Docker Compose manifests and host MIG/MPS/launch scripts
+# 3. Emit Docker Compose manifests and host MIG/MPS/launch/teardown scripts
 cuda-box emit configs/stacks/dual_750b_8x_b300.yaml --out-dir ./deploy_b300 --format all
 
-# 4. Run hardware & topology doctor (mock or live host)
+# 4. Export a validated magic-box-mesh/v1 config (or magic-box-node/v1 --fragment)
+cuda-box export-mesh configs/stacks/dual_750b_8x_b300.yaml \
+  --node-id brev-b300-01 --tailscale-ip 100.64.10.1 --cost-tier flagship \
+  --output ./mesh-b300.yaml
+
+# 5. Run hardware & topology doctor (mock or live host)
 cuda-box doctor --mock-topology b300 --stack configs/stacks/dual_750b_8x_b300.yaml
 cuda-box doctor --mock-topology h100nvl --stack configs/stacks/paired_2x_h100nvl_tp2.yaml --json
 
-# 5. Audit static backend selection & scan SGLang logs for silent fallbacks
+# 6. Audit static backend selection & scan SGLang logs for silent fallbacks
 cuda-box check-fallback --stack configs/stacks/dual_750b_8x_b300.yaml --strict
 cuda-box check-fallback --log-file ./sglang.log --min-backend-hits 1 --strict --json
 
-# 6. Audit compiled CUDA .cubin + SASS/ptxas artifacts (Gate 1)
+# 7. Audit compiled CUDA .cubin + SASS/ptxas artifacts (Gate 1)
 cuda-box audit-sass build/engram_hbm_gather_sm_103a.cubin \
   --arch sm_103a \
   --ptxas-log build/engram_hbm_gather_sm_103a.ptxas.log \
@@ -128,8 +133,9 @@ The runner emits deterministic verification artifacts under `reports/` (`gate1_r
 
 `cuda-magic-box` is part of the cross-accelerator **Magic Box** clean-room inference hypervisor family sharing consistent offline Gate-1 verification discipline across hardware vendors:
 
-| Repository | Target Accelerator | Core Stack |
+| Repository | Target Accelerator / Role | Core Stack |
 | --- | --- | --- |
+| [**`magic-box-mesh`**](https://github.com/vantbhp/magic-box-mesh) | Fleet L7 Control Plane (NVIDIA + AMD + AWS Trainium + TPU) | Go L7 OpenAI/Anthropic Router + 64-Shard Prefix Affinity + Circuit Breaker + Surgical Canary |
 | [**`cuda-magic-box`**](https://github.com/vantbhp/cuda-magic-box) *(this repo)* | NVIDIA Hopper (`H100` / `H100 NVL` / `H200`, `sm_90a`) & Blackwell (`B200` `sm_100a` / `B300` `sm_103a`) | SGLang + FlashInfer + TRT-LLM + DeepGEMM + MIG / MPS / MPS-on-MIG |
 | [**`rocm-magic-box`**](https://github.com/vantbhp/rocm-magic-box) | AMD Instinct `MI300X` / `MI325X` (`gfx942`) & `MI350X` / `MI355X` (`gfx950`) | SGLang + AITER + HIP + XCD (`SPX/DPX/QPX/CPX`) |
 | [**`nki-magic-box`**](https://github.com/vantbhp/nki-magic-box) | AWS Trainium (`trn1` / `trn2` / `trn3`) | NKI + 2D Torus Planner + `neuronx-cc` `.neff` CI |

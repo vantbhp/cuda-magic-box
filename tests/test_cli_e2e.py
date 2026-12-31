@@ -53,7 +53,7 @@ def _load_script_module(script_name: str) -> ModuleType:
 def test_cli_help_lists_all_subcommands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    for cmd in ("plan", "emit", "doctor", "check-fallback", "audit-sass"):
+    for cmd in ("plan", "emit", "export-mesh", "doctor", "check-fallback", "audit-sass"):
         assert cmd in result.output
 
 
@@ -115,6 +115,7 @@ def test_cli_emit_writes_artifacts_and_enforces_guards(tmp_path: Path) -> None:
     assert res_ok.exit_code == 0, res_ok.output
     assert (out_dir / "plan.json").is_file()
     assert (out_dir / "00_setup_hypervisor.sh").is_file()
+    assert (out_dir / "01_teardown_hypervisor.sh").is_file()
     assert (out_dir / "docker-compose.yml").is_file()
     assert (out_dir / "launch_deepseek_v4_engram_750b.sh").is_file()
     assert (out_dir / "launch_glm54_loop_744b.sh").is_file()
@@ -400,3 +401,69 @@ def test_generate_gate1_report_end_to_end(tmp_path: Path) -> None:
     assert mod.main(["--reports-dir", str(reports_dir)]) == 0
     failed_report = json.loads((reports_dir / "gate1_report.json").read_text(encoding="utf-8"))
     assert failed_report["overall_status"] == "FAIL"
+
+
+@pytest.mark.parametrize("preset_name", ALL_PRESETS)
+def test_cli_export_mesh_standalone_and_fragment_contract(
+    preset_name: str,
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    preset_path = STACKS_DIR / preset_name
+    out_mesh = tmp_path / f"{preset_path.stem}.mesh.yaml"
+    res_mesh = runner.invoke(
+        app,
+        [
+            "export-mesh",
+            str(preset_path),
+            "--node-id",
+            "brev-test-01",
+            "--tailscale-ip",
+            "100.64.10.1",
+            "--cost-tier",
+            "flagship",
+            "--output",
+            str(out_mesh),
+        ],
+    )
+    assert res_mesh.exit_code == 0, res_mesh.output
+    raw_mesh = out_mesh.read_text(encoding="utf-8")
+    assert raw_mesh.startswith("# SPDX-License-Identifier: Apache-2.0")
+    doc: dict[str, Any] = yaml.safe_load(raw_mesh)
+
+    assert doc["apiVersion"] == "magic-box-mesh/v1"
+    assert doc["kind"] == "MeshConfig"
+    assert doc["nodes"][0]["node_id"] == "brev-test-01"
+    assert doc["nodes"][0]["vendor"] == "nvidia"
+    assert doc["nodes"][0]["hypervisor"]["kind"] == "cuda-magic-box"
+    assert doc["fabric_domains"][0]["collective_stack"] == "nccl"
+    assert doc["fabric_domains"][0]["node_ids"] == ["brev-test-01"]
+    assert len(doc["pools"]) >= 1
+    for pool in doc["pools"]:
+        assert pool["patch_env_var"] == "CUDA_BOX_USE_PATCH"
+        assert pool["engine"] == "sglang"
+        if pool["weight_dtype"] == "awq_int4":
+            assert pool["require_native_quant"] is False
+        for sl in pool["slices"]:
+            assert sl["health_path"] == "/health"
+            assert sl["metrics_path"] == "/metrics"
+            assert sl["telemetry_adapter"] == "sglang_prometheus"
+            assert sl["endpoint"].startswith("http://100.64.10.1:")
+            assert sl["hardware_slice"]["kind"] in {
+                "nvidia_exclusive",
+                "nvidia_mig",
+                "nvidia_mps",
+                "nvidia_mps_on_mig",
+            }
+
+    # Verify --fragment mode emits magic-box-node/v1 to stdout
+    res_frag = runner.invoke(
+        app,
+        ["export-mesh", str(preset_path), "--fragment", "--node-id", "brev-frag-01"],
+    )
+    assert res_frag.exit_code == 0, res_frag.output
+    frag: dict[str, Any] = yaml.safe_load(res_frag.stdout)
+    assert frag["schema_version"] == "magic-box-node/v1"
+    assert set(frag.keys()) == {"schema_version", "fabric_domains", "nodes", "pools", "models"}
+    assert frag["nodes"][0]["node_id"] == "brev-frag-01"

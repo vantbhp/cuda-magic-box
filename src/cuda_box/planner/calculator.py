@@ -58,6 +58,30 @@ _MPS_DAEMON_OVERHEAD_GIB: float = 0.60
 _MPS_ON_MIG_SHARED_OVERHEAD_GIB: float = _MPS_DAEMON_OVERHEAD_GIB + _MIG_SLICE_RESERVE_GIB
 _ENV_VAR_SANITIZE_RE = re.compile(r"[^A-Za-z0-9]+")
 
+# Canonical upstream SGLang ServerArgs CLI token mappings.
+_SGLANG_MOE_RUNNER_CLI_MAP: dict[MoeBackend, str] = {
+    MoeBackend.DEEPGEMM: "deep_gemm",
+    MoeBackend.FLASHINFER_CUTLASS: "flashinfer_cutlass",
+    MoeBackend.FLASHINFER_TRTLLM: "flashinfer_trtllm",
+    MoeBackend.TRITON: "triton",
+    # Upstream SGLang --moe-runner-backend has no 'marlin' choice; W4A16 MoE uses triton/moe_wna16.
+    MoeBackend.MARLIN: "triton",
+}
+
+_SGLANG_FP8_GEMM_CLI_MAP: dict[GemmBackend, str] = {
+    GemmBackend.DEEPGEMM: "deep_gemm",
+    GemmBackend.FLASHINFER_TRTLLM: "flashinfer_trtllm",
+    GemmBackend.FLASHINFER_CUTLASS: "cutlass",
+    GemmBackend.TRITON: "triton",
+    GemmBackend.CUBLASLT: "auto",
+}
+
+_SGLANG_FP4_GEMM_CLI_MAP: dict[GemmBackend, str] = {
+    GemmBackend.FLASHINFER_CUTLASS: "flashinfer_cutlass",
+    GemmBackend.FLASHINFER_TRTLLM: "flashinfer_trtllm",
+    GemmBackend.TRITON: "auto",
+}
+
 
 def mig_slice_env_var(gpu_index: int, slice_id: str) -> str:
     """Return canonical .env.cuda_box variable name for a MIG slice UUID."""
@@ -89,10 +113,13 @@ def resolve_vm_backends(vm: AiVmSpec, profile: HardwareProfile) -> ResolvedBacke
 
     if weight_dtype in (QuantFormat.NVFP4, QuantFormat.MXFP4):
         if is_hopper:
+            # Hopper sm_90a lacks native tcgen05 FP4 Tensor Cores; fall back to valid upstream
+            # SGLang W4A16 flags ('moe_wna16' + triton MoE runner for MoE, 'awq_marlin' for dense)
+            # instead of invalid '--quantization w4a16 --moe-runner-backend marlin'.
             default_attn = AttentionBackend.FA3
             default_gemm = GemmBackend.MARLIN
-            default_moe: MoeBackend | None = MoeBackend.MARLIN if is_moe else None
-            quant_flag = "w4a16"
+            default_moe: MoeBackend | None = MoeBackend.TRITON if is_moe else None
+            quant_flag = "moe_wna16" if is_moe else "awq_marlin"
             is_degraded = True
         else:
             default_attn = AttentionBackend.TRTLLM_MLA if is_mla else AttentionBackend.FLASHINFER
@@ -110,7 +137,7 @@ def resolve_vm_backends(vm: AiVmSpec, profile: HardwareProfile) -> ResolvedBacke
     elif weight_dtype == QuantFormat.AWQ_INT4:
         default_attn = AttentionBackend.FA3 if is_hopper else AttentionBackend.FLASHINFER
         default_gemm = GemmBackend.MARLIN
-        default_moe = MoeBackend.MARLIN if is_moe else None
+        default_moe = MoeBackend.TRITON if is_moe else None
         quant_flag = "awq_marlin"
     else:  # QuantFormat.BF16
         default_attn = AttentionBackend.FA3 if is_hopper else AttentionBackend.FLASHINFER
@@ -212,6 +239,12 @@ def _compute_private_overhead_gib(vm: AiVmSpec, total_weights_hbm_gib: float) ->
     return round(float(num_gpus) * (runtime_per_gpu + cuda_graph_per_gpu + activation_per_gpu), 2)
 
 
+def compute_vm_private_overhead_gib(vm: AiVmSpec) -> float:
+    """Compute mode-aware private per-VM runtime/graph/activation overhead (GiB) from a VM spec."""
+    backbone_gib, engram_hbm_gib, _ = _compute_weights_gib(vm)
+    return _compute_private_overhead_gib(vm, round(backbone_gib + engram_hbm_gib, 2))
+
+
 def _domain_id_for_vm(vm: AiVmSpec) -> str:
     """Return deterministic, path-safe memory domain identifier for a VM."""
     if vm.partition_mode == PartitionMode.EXCLUSIVE:
@@ -249,7 +282,13 @@ def _build_env_vars(
 
     if config.isolation_mode == IsolationMode.HARD:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(len(vm.gpu_indices)))
-    elif vm.partition_mode in (PartitionMode.MIG, PartitionMode.MPS_ON_MIG):
+    elif vm.partition_mode == PartitionMode.MPS:
+        # Host MPS daemon is launched with CUDA_VISIBLE_DEVICES=<gpu_index>, remapping it to ordinal 0.
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+    elif vm.partition_mode == PartitionMode.MPS_ON_MIG:
+        # Host MPS-on-MIG daemon is launched with CUDA_VISIBLE_DEVICES=<MIG_UUID>, remapping it to ordinal 0.
+        env["CUDA_VISIBLE_DEVICES"] = "0"
+    elif vm.partition_mode == PartitionMode.MIG:
         slice_id = vm.mig_slice_id or vm.vm_id
         env["CUDA_VISIBLE_DEVICES"] = f"${{{mig_slice_env_var(vm.gpu_indices[0], slice_id)}}}"
     else:
@@ -289,6 +328,7 @@ def _build_launch_command(
         vm.workload.hf_repo,
         "--served-model-name",
         vm.workload.model_id,
+        "--enable-metrics",
         "--host",
         "0.0.0.0",
         "--port",
@@ -308,8 +348,22 @@ def _build_launch_command(
     cmd.extend(["--attention-backend", backends.attention_backend.value])
     if backends.quantization_flag is not None:
         cmd.extend(["--quantization", backends.quantization_flag])
+    if vm.workload.weight_dtype == QuantFormat.FP8_E4M3:
+        fp8_gemm_cli = _SGLANG_FP8_GEMM_CLI_MAP.get(backends.gemm_backend)
+        if fp8_gemm_cli is not None:
+            cmd.extend(["--fp8-gemm-backend", fp8_gemm_cli])
+    elif (
+        vm.workload.weight_dtype in (QuantFormat.NVFP4, QuantFormat.MXFP4)
+        and not backends.is_degraded_compute
+    ):
+        fp4_gemm_cli = _SGLANG_FP4_GEMM_CLI_MAP.get(backends.gemm_backend)
+        if fp4_gemm_cli is not None:
+            cmd.extend(["--fp4-gemm-backend", fp4_gemm_cli])
     if backends.moe_runner_backend is not None:
-        cmd.extend(["--moe-runner-backend", backends.moe_runner_backend.value])
+        moe_cli = _SGLANG_MOE_RUNNER_CLI_MAP.get(
+            backends.moe_runner_backend, backends.moe_runner_backend.value
+        )
+        cmd.extend(["--moe-runner-backend", moe_cli])
 
     cmd.extend(
         [
@@ -820,10 +874,17 @@ def plan_stack(
                 effective_hbm_budget_gib = domain_total
                 shared_overhead_share_gib = 0.0
 
-            available_kv_gib = round(
+            physical_available_kv_gib = round(
                 effective_hbm_budget_gib - total_weights_hbm_gib - private_overhead_gib,
                 2,
             )
+            if vm.mem_fraction_static is not None and domain_total > 0.0:
+                static_pool_gib = vm.mem_fraction_static * domain_total
+                static_kv_gib = round(static_pool_gib - total_weights_hbm_gib, 2)
+                available_kv_gib = round(min(physical_available_kv_gib, static_kv_gib), 2)
+            else:
+                static_pool_gib = None
+                available_kv_gib = physical_available_kv_gib
             pre_kv_used_gib = total_weights_hbm_gib + private_overhead_gib
             pre_kv_utilization_pct = (
                 round((pre_kv_used_gib / effective_hbm_budget_gib) * 100.0, 2)
@@ -835,7 +896,7 @@ def plan_stack(
             if domain_total > 0.0:
                 if is_mps_domain:
                     raw_frac = round(
-                        (total_weights_hbm_gib + max(0.0, available_kv_gib)) / domain_total,
+                        (total_weights_hbm_gib + max(0.0, physical_available_kv_gib)) / domain_total,
                         3,
                     )
                     upper_cap = max(
@@ -845,10 +906,13 @@ def plan_stack(
                     upper_cap = min(0.92, upper_cap)
                     recommended_mem_frac = round(max(0.03, min(raw_frac, upper_cap)), 3)
 
-                    max_allowed_override = effective_hbm_budget_gib / domain_total
+                    max_allowed_override = max(
+                        0.0,
+                        (effective_hbm_budget_gib - private_overhead_gib) / domain_total,
+                    )
                     if (
                         vm.mem_fraction_static is not None
-                        and vm.mem_fraction_static > max_allowed_override + 1e-9
+                        and vm.mem_fraction_static > round(max_allowed_override, 3) + 1e-6
                     ):
                         _record_diag(
                             Diagnostic(
@@ -858,10 +922,12 @@ def plan_stack(
                                 gpu_index=vm.gpu_indices[0],
                                 message=(
                                     f"VM {vm.vm_id} sets mem_fraction_static="
-                                    f"{vm.mem_fraction_static:.3f}, which exceeds its MPS pinned "
-                                    f"memory cap fraction {max_allowed_override:.3f} "
-                                    f"({effective_hbm_budget_gib:.2f}/{domain_total:.2f} GiB) "
-                                    "because cudaMemGetInfo() reports full domain HBM under MPS."
+                                    f"{vm.mem_fraction_static:.3f}, which exceeds its safe MPS "
+                                    f"ceiling {max_allowed_override:.3f} "
+                                    f"(({effective_hbm_budget_gib:.2f} - {private_overhead_gib:.2f})/"
+                                    f"{domain_total:.2f} GiB) because cudaMemGetInfo() reports "
+                                    "full domain HBM under MPS and private runtime/graph overhead "
+                                    "must remain inside the pinned cap."
                                 ),
                                 remediation=(
                                     f"Set mem_fraction_static <= {recommended_mem_frac:.3f} or "
@@ -871,7 +937,7 @@ def plan_stack(
                         )
                 else:
                     raw_frac = round(
-                        (total_weights_hbm_gib + max(0.0, available_kv_gib)) / domain_total,
+                        (total_weights_hbm_gib + max(0.0, physical_available_kv_gib)) / domain_total,
                         3,
                     )
                     recommended_mem_frac = round(max(0.03, min(raw_frac, 0.92)), 3)
@@ -915,20 +981,33 @@ def plan_stack(
 
             # OOM / headroom / status classification.
             if available_kv_gib < 0.0:
+                if (
+                    static_pool_gib is not None
+                    and static_pool_gib < total_weights_hbm_gib
+                ):
+                    oom_msg = (
+                        f"VM {vm.vm_id} HBM OOM: explicit mem_fraction_static="
+                        f"{vm.mem_fraction_static:.3f} caps static pool to "
+                        f"{static_pool_gib:.2f} GiB, below model weights "
+                        f"({total_weights_hbm_gib:.2f} GiB) on {profile.sku.value}."
+                    )
+                else:
+                    oom_msg = (
+                        f"VM {vm.vm_id} HBM OOM: weights ({total_weights_hbm_gib:.2f} GiB) + "
+                        f"overhead ({private_overhead_gib:.2f} GiB) = {pre_kv_used_gib:.2f} GiB "
+                        f"exceeds budget {effective_hbm_budget_gib:.2f} GiB on {profile.sku.value}."
+                    )
                 _record_diag(
                     Diagnostic(
                         code="HBM_OOM",
                         severity=Severity.ERROR,
                         vm_id=vm.vm_id,
                         gpu_index=vm.gpu_indices[0],
-                        message=(
-                            f"VM {vm.vm_id} HBM OOM: weights ({total_weights_hbm_gib:.2f} GiB) + "
-                            f"overhead ({private_overhead_gib:.2f} GiB) = {pre_kv_used_gib:.2f} GiB "
-                            f"exceeds budget {effective_hbm_budget_gib:.2f} GiB on {profile.sku.value}."
-                        ),
+                        message=oom_msg,
                         remediation=(
-                            "Move to a higher-HBM SKU, increase GPU count, enable Engram "
-                            "hybrid_hbm_cache/host_offload, or choose a lower-bit quantization."
+                            "Increase mem_fraction_static (within safe HBM headroom), move to a "
+                            "higher-HBM SKU, increase GPU count, enable Engram offload, or choose "
+                            "a lower-bit quantization."
                         ),
                     )
                 )

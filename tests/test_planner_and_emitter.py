@@ -111,6 +111,7 @@ def test_all_9_presets_load_plan_and_emit(preset_name: str, tmp_path: Path) -> N
 
     assert "plan.json" in emitted_names
     assert "00_setup_hypervisor.sh" in emitted_names
+    assert "01_teardown_hypervisor.sh" in emitted_names
     assert "docker-compose.yml" in emitted_names
     for vm_res in plan.vms:
         assert f"launch_{vm_res.vm_id}.sh" in emitted_names
@@ -119,7 +120,7 @@ def test_all_9_presets_load_plan_and_emit(preset_name: str, tmp_path: Path) -> N
     reloaded = PlanResult.model_validate_json((out_dir / "plan.json").read_text(encoding="utf-8"))
     assert reloaded == plan
 
-    # Verify 00_setup_hypervisor.sh is executable and configures host properly.
+    # Verify 00_setup_hypervisor.sh and 01_teardown_hypervisor.sh are executable and syntactically valid.
     setup_path = out_dir / "00_setup_hypervisor.sh"
     setup_mode = os.stat(setup_path).st_mode
     assert setup_mode & stat.S_IXUSR
@@ -129,15 +130,25 @@ def test_all_9_presets_load_plan_and_emit(preset_name: str, tmp_path: Path) -> N
     assert "# SPDX-License-Identifier: Apache-2.0" in setup_text
     assert "nvidia-smi -pm 1" in setup_text
     assert "kernel.numa_balancing=0" in setup_text
+    assert "CUDA_BOX_SKIP_MIG_APPLY" in setup_text
+    assert "CUDA_BOX_FORCE_MIG_RESET" in setup_text
     for gpu_plan in plan.gpu_plans:
         if gpu_plan.mig_enabled:
-            cgi_csv = ",".join(gpu_plan.mig_cgi_ordered_profiles)
+            cgi_csv = ",".join(
+                f"{p.profile_name}:{p.placement_start}" for p in gpu_plan.mig_placements
+            )
             assert f"nvidia-smi mig -i {gpu_plan.gpu_index} -cgi {cgi_csv} -C" in setup_text
             assert "nvidia-smi -L" in setup_text
+            assert f"nvidia-smi mig -lgi -i {gpu_plan.gpu_index}" in setup_text
         else:
             assert f"nvidia-smi -i {gpu_plan.gpu_index} -mig 0" in setup_text
 
-    # Verify docker-compose.yml parses cleanly via yaml.safe_load and prevents GPU double-remapping.
+    teardown_path = out_dir / "01_teardown_hypervisor.sh"
+    assert os.stat(teardown_path).st_mode & stat.S_IXUSR
+    td_syntax = subprocess.run(["bash", "-n", str(teardown_path)], check=False, capture_output=True, text=True)
+    assert td_syntax.returncode == 0, f"bash -n failed on {teardown_path}: {td_syntax.stderr}"
+
+    # Verify hardened Compose v2 docker-compose.yml parses cleanly and prevents GPU double-remapping.
     compose_raw = (out_dir / "docker-compose.yml").read_text(encoding="utf-8")
     assert compose_raw.startswith("# SPDX-License-Identifier: Apache-2.0")
     compose_data: dict[str, Any] = yaml.safe_load(compose_raw)
@@ -146,11 +157,20 @@ def test_all_9_presets_load_plan_and_emit(preset_name: str, tmp_path: Path) -> N
     assert set(services.keys()) == {v.vm_id for v in plan.vms}
 
     for vm_res in plan.vms:
+        assert "--enable-metrics" in vm_res.launch_command
+        assert "--served-model-name" in vm_res.launch_command
         svc = services[vm_res.vm_id]
-        assert svc["runtime"] == "nvidia"
+        assert "runtime" not in svc
+        devices = svc["deploy"]["resources"]["reservations"]["devices"]
+        assert devices[0]["driver"] == "nvidia"
+        assert devices[0]["capabilities"] == ["gpu"]
+        assert svc["ports"][0].startswith("${CUDA_BOX_BIND_HOST:-127.0.0.1}:")
+        assert "/health" in svc["healthcheck"]["test"][1]
+        assert f"CUDA_BOX_NUMA{vm_res.numa_node}_CPUS" in svc["cpuset"]
         env = svc["environment"]
         expected_cuda_vis = ",".join(str(i) for i in range(len(vm_res.gpu_indices)))
         assert env["CUDA_VISIBLE_DEVICES"] == expected_cuda_vis
+        assert env["NVIDIA_DRIVER_CAPABILITIES"] == "compute,utility"
         assert "NVIDIA_VISIBLE_DEVICES" in env
         assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
         assert vm_res.vm_id in env["FLASHINFER_WORKSPACE_BASE"]
@@ -187,6 +207,7 @@ def test_preset_specific_invariants() -> None:
     assert engram_vm.engram_hbm_gib > 180.0
     assert engram_vm.engram_host_ram_gib == 0.0
     assert engram_vm.kv_replication_factor == 1  # DP attention enabled
+    assert loop_vm.kv_replication_factor == 4  # MLA replicated under TP=4 without DP attention
     assert loop_vm.physical_layers == 78
     assert loop_vm.effective_layers == 106
 
@@ -195,6 +216,7 @@ def test_preset_specific_invariants() -> None:
     assert b200_plan.feasible is True
     assert b200_plan.has_degraded_compute is False
     assert all(v.status in (VmStatus.OPTIMAL, VmStatus.FEASIBLE) for v in b200_plan.vms)
+    assert b200_plan.vms[1].kv_replication_factor == 4
 
     # Dual-750B on 8x H200 hybrid: feasible, 48 GiB Engram cache, degraded compute flagged.
     h200_plan = plan_stack(load_stack_config(STACKS_DIR / "dual_750b_8x_h200_hybrid.yaml"))
@@ -202,6 +224,7 @@ def test_preset_specific_invariants() -> None:
     assert h200_plan.has_degraded_compute is True
     assert h200_plan.vms[0].engram_hbm_gib == 48.0
     assert h200_plan.vms[0].engram_host_ram_gib > 180.0
+    assert h200_plan.vms[1].kv_replication_factor == 4
     assert all(v.status == VmStatus.DEGRADED_COMPUTE for v in h200_plan.vms)
     assert any(d.code == "COMPUTE_DEGRADED_FP4_ON_HOPPER" for d in h200_plan.diagnostics)
 
@@ -750,13 +773,18 @@ def test_mixed_quant_backend_dispatcher_matrix_and_overrides() -> None:
     assert r_b300_mxfp4.quantization_flag == "mxfp4"
     assert r_b300_mxfp4.is_degraded_compute is False
 
-    # Hopper NVFP4 fallback -> Marlin W4A16 degraded
+    # Hopper NVFP4 fallback -> valid upstream SGLang W4A16 flags (moe_wna16 + triton for MoE, awq_marlin for dense)
     r_h100_nvfp4 = resolve_vm_backends(_make_vm(QuantFormat.NVFP4, is_mla=True, num_experts=64), h100)
     assert r_h100_nvfp4.attention_backend == AttentionBackend.FA3
     assert r_h100_nvfp4.gemm_backend == GemmBackend.MARLIN
-    assert r_h100_nvfp4.moe_runner_backend == MoeBackend.MARLIN
-    assert r_h100_nvfp4.quantization_flag == "w4a16"
+    assert r_h100_nvfp4.moe_runner_backend == MoeBackend.TRITON
+    assert r_h100_nvfp4.quantization_flag == "moe_wna16"
     assert r_h100_nvfp4.is_degraded_compute is True
+
+    r_h100_nvfp4_dense = resolve_vm_backends(_make_vm(QuantFormat.NVFP4, is_mla=False, num_experts=None), h100)
+    assert r_h100_nvfp4_dense.quantization_flag == "awq_marlin"
+    assert r_h100_nvfp4_dense.moe_runner_backend is None
+    assert r_h100_nvfp4_dense.is_degraded_compute is True
 
     # FP8 on Hopper & Blackwell -> DeepGEMM JIT
     r_h100_fp8 = resolve_vm_backends(_make_vm(QuantFormat.FP8_E4M3, num_experts=64), h100)
@@ -804,6 +832,7 @@ def test_emitter_format_selection(tmp_path: Path) -> None:
     assert {p.name for p in compose_only} == {
         "plan.json",
         "00_setup_hypervisor.sh",
+        "01_teardown_hypervisor.sh",
         "docker-compose.yml",
     }
 
@@ -811,5 +840,404 @@ def test_emitter_format_selection(tmp_path: Path) -> None:
     assert {p.name for p in scripts_only} == {
         "plan.json",
         "00_setup_hypervisor.sh",
+        "01_teardown_hypervisor.sh",
         "launch_agent_123b_fp8.sh",
     }
+
+
+def test_schema_blocks_volume_injection_and_validates_numa_ep_tp() -> None:
+    wl = _sample_workload()
+    base_vm = AiVmSpec(
+        vm_id="vm0",
+        name="VM 0",
+        gpu_indices=(0,),
+        numa_node=7,  # Supports 8-NUMA EPYC/Xeon nodes (0..7)
+        http_port=8000,
+        master_port=29500,
+        workload=wl,
+    )
+    assert base_vm.numa_node == 7
+
+    with pytest.raises(ValidationError):
+        AiVmSpec(
+            vm_id="vm_numa8",
+            name="Bad NUMA",
+            gpu_indices=(0,),
+            numa_node=8,
+            http_port=8000,
+            master_port=29500,
+            workload=wl,
+        )
+
+    for bad_path in (
+        "/var/cache/cuda_box:ro",
+        "/var/cache/../etc",
+        "relative/cache",
+        "/var/cache with spaces",
+        "/var/cache'quote",
+        "/var/cache\nnewline",
+        "/",
+    ):
+        with pytest.raises(ValidationError):
+            HypervisorStackConfig(
+                stack_name="bad-jit-root",
+                sku=CudaSKU.H100_SXM,
+                node_gpu_count=1,
+                jit_cache_root=bad_path,
+                vms=(base_vm,),
+            )
+        with pytest.raises(ValidationError):
+            HypervisorStackConfig(
+                stack_name="bad-mps-root",
+                sku=CudaSKU.H100_SXM,
+                node_gpu_count=1,
+                mps_pipe_root=bad_path,
+                vms=(base_vm,),
+            )
+
+    with pytest.raises(ValidationError, match="ep_size"):
+        AiVmSpec(
+            vm_id="bad_ep",
+            name="Bad EP",
+            gpu_indices=(0, 1),
+            tp_size=2,
+            ep_size=4,
+            http_port=8000,
+            master_port=29500,
+            workload=wl,
+        )
+
+    with pytest.raises(ValidationError, match="tp_size"):
+        AiVmSpec(
+            vm_id="idle_gpus",
+            name="Idle GPUs without DP attention",
+            gpu_indices=(0, 1, 2, 3),
+            tp_size=2,
+            enable_dp_attention=False,
+            http_port=8000,
+            master_port=29500,
+            workload=wl,
+        )
+
+
+def test_calculator_sglang_cli_flags_and_mem_fraction_static_oom_and_mps_overhead() -> None:
+    # 1. FP8 MoE emits --enable-metrics, --served-model-name, --fp8-gemm-backend deep_gemm,
+    #    and --moe-runner-backend deep_gemm (with underscore!).
+    fp8_moe_cfg = HypervisorStackConfig(
+        stack_name="fp8-moe-flags",
+        sku=CudaSKU.H200_SXM,
+        node_gpu_count=1,
+        vms=(
+            AiVmSpec(
+                vm_id="fp8_moe",
+                name="FP8 MoE",
+                gpu_indices=(0,),
+                http_port=8000,
+                master_port=29500,
+                workload=_sample_workload(
+                    params_b=32.0, dtype=QuantFormat.FP8_E4M3, num_experts=64
+                ),
+            ),
+        ),
+    )
+    fp8_plan = plan_stack(fp8_moe_cfg)
+    cmd = fp8_plan.vms[0].launch_command
+    assert "--enable-metrics" in cmd
+    assert cmd[cmd.index("--served-model-name") + 1] == "test-model"
+    assert cmd[cmd.index("--fp8-gemm-backend") + 1] == "deep_gemm"
+    assert cmd[cmd.index("--moe-runner-backend") + 1] == "deep_gemm"
+
+    # 2. Blackwell NVFP4 emits --fp4-gemm-backend flashinfer_cutlass.
+    b300_plan = plan_stack(load_stack_config(STACKS_DIR / "dual_750b_8x_b300.yaml"))
+    b300_cmd = b300_plan.vms[0].launch_command
+    assert b300_cmd[b300_cmd.index("--fp4-gemm-backend") + 1] == "flashinfer_cutlass"
+
+    # 3. Hopper FP4 NEVER emits invalid --quantization w4a16 or --moe-runner-backend marlin.
+    h200_plan = plan_stack(load_stack_config(STACKS_DIR / "dual_750b_8x_h200_hybrid.yaml"))
+    for vm_res in h200_plan.vms:
+        assert "w4a16" not in vm_res.launch_command
+        assert vm_res.launch_command[vm_res.launch_command.index("--quantization") + 1] == "moe_wna16"
+        assert vm_res.launch_command[vm_res.launch_command.index("--moe-runner-backend") + 1] == "triton"
+
+    # 4. Explicit mem_fraction_static too small for model weights on EXCLUSIVE VM MUST be OOM!
+    low_frac_cfg = HypervisorStackConfig(
+        stack_name="low-static-frac",
+        sku=CudaSKU.H100_SXM,
+        node_gpu_count=1,
+        vms=(
+            AiVmSpec(
+                vm_id="under_alloc",
+                name="Too Low Static Frac",
+                gpu_indices=(0,),
+                mem_fraction_static=0.10,  # 7.96 GiB < ~31 GiB weights
+                http_port=8000,
+                master_port=29500,
+                workload=_sample_workload(params_b=32.0, dtype=QuantFormat.FP8_E4M3),
+            ),
+        ),
+    )
+    low_frac_plan = plan_stack(low_frac_cfg)
+    assert low_frac_plan.feasible is False
+    assert low_frac_plan.vms[0].status == VmStatus.OOM
+    assert low_frac_plan.vms[0].available_kv_gib < 0.0
+
+    # 5. MPS mem_fraction_static exceeding (pinned_cap - private_overhead)/domain_hbm MUST fail!
+    #    pinned=40.0 on H200 (140.40 GiB): 40/140.4 = 0.285, but after ~2.4 GiB overhead ceiling is ~0.268.
+    mps_borderline_cfg = HypervisorStackConfig(
+        stack_name="mps-overhead-ceiling",
+        sku=CudaSKU.H200_SXM,
+        node_gpu_count=1,
+        vms=(
+            AiVmSpec(
+                vm_id="mps_border",
+                name="MPS Borderline",
+                partition_mode=PartitionMode.MPS,
+                gpu_indices=(0,),
+                mps_active_thread_pct=50.0,
+                mps_pinned_mem_limit_gib=40.0,
+                mem_fraction_static=0.284,  # <= 40/140.4, but > (40 - overhead)/140.4!
+                http_port=8000,
+                master_port=29500,
+                cuda_graph_max_bs=64,
+                workload=_sample_workload(params_b=8.0, dtype=QuantFormat.AWQ_INT4),
+            ),
+        ),
+    )
+    mps_border_plan = plan_stack(mps_borderline_cfg)
+    assert mps_border_plan.feasible is False
+    assert any(d.code == "MPS_MEM_FRACTION_EXCEEDS_CAP" for d in mps_border_plan.diagnostics)
+
+
+def test_shell_mock_mig_quiesce_reset_exact_uuid_mapping_mps_and_teardown(tmp_path: Path) -> None:
+    """Execute emitted bash scripts against mock nvidia-smi & nvidia-cuda-mps-control binaries."""
+    # Emit hybrid 4x H100 NVL (GPU 0-1 EXCLUSIVE, GPU 2 MIG 4g+3g, GPU 3 MPS) AND 1x H100 NVL 4-VM MIG.
+    mig4_cfg = load_stack_config(STACKS_DIR / "vmware_1x_h100nvl_mig_4vm.yaml").model_copy(
+        update={
+            "jit_cache_root": str(tmp_path / "jit_cache"),
+            "mps_pipe_root": str(tmp_path / "mps_pipes"),
+        }
+    )
+    mig4_plan = plan_stack(mig4_cfg)
+    mig4_dir = tmp_path / "mig4_deploy"
+    emit_stack_artifacts(mig4_cfg, mig4_plan, mig4_dir, fmt="all")
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    state_dir = tmp_path / "mock_state"
+    state_dir.mkdir()
+
+    # Fake nvidia-smi supporting compute-apps, mig.mode.current/pending, --gpu-reset, -mig, mig -lgi/-dci/-dgi/-cgi, -L
+    fake_nvidia_smi = fake_bin / "nvidia-smi"
+    fake_nvidia_smi.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+LOG="${MOCK_LOG:?}"
+printf 'nvidia-smi %s\\n' "$*" >> "$LOG"
+if [[ "${MOCK_SMI_FAIL:-0}" == "1" ]]; then
+  echo "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver." >&2
+  exit 9
+fi
+case "$*" in
+  *"-pm 1"*)
+    exit 0
+    ;;
+  *"--query-compute-apps"*)
+    if [[ -n "${MOCK_COMPUTE_APPS:-}" ]]; then
+      printf '%s\\n' "$MOCK_COMPUTE_APPS"
+    fi
+    exit 0
+    ;;
+  *"--query-gpu=mig.mode.current,mig.mode.pending"*)
+    STATE_FILE="${MOCK_STATE_DIR}/mig_mode"
+    if [[ -f "$STATE_FILE" ]]; then
+      cat "$STATE_FILE"
+    else
+      printf '%s\\n' "${MOCK_MIG_MODES:-Enabled, Enabled}"
+    fi
+    exit 0
+    ;;
+  *"--gpu-reset"*)
+    printf '%s\\n' "${MOCK_POST_RESET_MODES:-Enabled, Enabled}" > "${MOCK_STATE_DIR}/mig_mode"
+    exit 0
+    ;;
+  *"-mig 1"*)
+    if [[ "${MOCK_NEEDS_RESET:-0}" == "1" ]]; then
+      printf 'Disabled, Enabled\\n' > "${MOCK_STATE_DIR}/mig_mode"
+    else
+      printf 'Enabled, Enabled\\n' > "${MOCK_STATE_DIR}/mig_mode"
+    fi
+    exit 0
+    ;;
+  *"-mig 0"*)
+    printf 'Disabled, Disabled\\n' > "${MOCK_STATE_DIR}/mig_mode"
+    exit 0
+    ;;
+  *"mig -lgi"*)
+    if [[ "${MOCK_HAS_LGI:-1}" == "1" ]]; then
+      cat <<'EOF'
++-------------------------------------------------------+
+| GPU instances:                                        |
+| GPU   Name             Profile  Instance   Placement  |
+|                          ID       ID       Start:Size |
+|=======================================================|
+|   0  MIG 3g.47gb          9        2          4:4     |
+|   0  MIG 1g.12gb         19        7          2:1     |
+|   0  MIG 1g.12gb         19        8          3:1     |
+|   0  MIG 2g.24gb         14        1          0:2     |
++-------------------------------------------------------+
+EOF
+    else
+      echo "No GPU instances found."
+    fi
+    exit 0
+    ;;
+  *"mig -i "*" -dci"*|*"mig -i "*" -dgi"*|*"mig -i "*" -cgi"*)
+    exit 0
+    ;;
+  "-L")
+    # Deliberately scrambled vs ascending placement_start (3g FIRST, 2g LAST!)
+    cat <<'EOF'
+GPU 0: NVIDIA H100 NVL (UUID: GPU-00000000-0000-0000-0000-000000000000)
+  MIG 3g.47gb     Device  0: (UUID: MIG-3g-slot4)
+  MIG 1g.12gb     Device  1: (UUID: MIG-1g-slot2)
+  MIG 1g.12gb     Device  2: (UUID: MIG-1g-slot3)
+  MIG 2g.24gb     Device  3: (UUID: MIG-2g-slot0)
+EOF
+    exit 0
+    ;;
+esac
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_nvidia_smi.chmod(0o755)
+
+    # Also provide fake sysctl & nvidia-cuda-mps-control so host script runs cleanly on macOS/Linux.
+    fake_sysctl = fake_bin / "sysctl"
+    fake_sysctl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_sysctl.chmod(0o755)
+
+    fake_mps = fake_bin / "nvidia-cuda-mps-control"
+    fake_mps.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+LOG="${MOCK_LOG:?}"
+if [[ "${1:-}" == "-d" ]]; then
+  printf 'mps-daemon CUDA_VISIBLE_DEVICES=%s PIPE=%s\\n' "${CUDA_VISIBLE_DEVICES:-}" "${CUDA_MPS_PIPE_DIRECTORY:-}" >> "$LOG"
+  exit 0
+fi
+cmd="$(cat || true)"
+printf 'mps-cmd %s PIPE=%s\\n' "$cmd" "${CUDA_MPS_PIPE_DIRECTORY:-}" >> "$LOG"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_mps.chmod(0o755)
+
+    base_env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(tmp_path),
+        "MOCK_STATE_DIR": str(state_dir),
+    }
+
+    # Case 1: Active compute process blocks MIG changes (fail-closed)
+    log1 = tmp_path / "case1.log"
+    res1 = subprocess.run(
+        ["bash", str(mig4_dir / "00_setup_hypervisor.sh")],
+        env={**base_env, "MOCK_LOG": str(log1), "MOCK_COMPUTE_APPS": "12345, python3"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res1.returncode != 0
+    assert "active compute processes" in res1.stderr.lower()
+    assert "-cgi" not in log1.read_text(encoding="utf-8")
+
+    # Case 2: nvidia-smi failure fails closed
+    log2 = tmp_path / "case2.log"
+    res2 = subprocess.run(
+        ["bash", str(mig4_dir / "00_setup_hypervisor.sh")],
+        env={**base_env, "MOCK_LOG": str(log2), "MOCK_SMI_FAIL": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode != 0
+
+    # Case 3: Pending GPU reset without force exits non-zero; with CUDA_BOX_FORCE_MIG_RESET=1 resets & succeeds!
+    log3a = tmp_path / "case3a.log"
+    (state_dir / "mig_mode").write_text("Disabled, Disabled\n", encoding="utf-8")
+    res3a = subprocess.run(
+        ["bash", str(mig4_dir / "00_setup_hypervisor.sh")],
+        env={**base_env, "MOCK_LOG": str(log3a), "MOCK_NEEDS_RESET": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res3a.returncode != 0
+    assert "--gpu-reset" in res3a.stderr
+
+    log3b = tmp_path / "case3b.log"
+    (state_dir / "mig_mode").write_text("Disabled, Disabled\n", encoding="utf-8")
+    res3b = subprocess.run(
+        ["bash", str(mig4_dir / "00_setup_hypervisor.sh")],
+        env={
+            **base_env,
+            "MOCK_LOG": str(log3b),
+            "MOCK_NEEDS_RESET": "1",
+            "CUDA_BOX_FORCE_MIG_RESET": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res3b.returncode == 0, res3b.stderr
+    assert "nvidia-smi --gpu-reset -i 0" in log3b.read_text(encoding="utf-8")
+
+    # Case 4: Exact (mig_profile, gi_placement_start) UUID assignment despite scrambled nvidia-smi -L!
+    env_content = (mig4_dir / ".env.cuda_box").read_text(encoding="utf-8")
+    env_kv = dict(
+        line.split("=", 1) for line in env_content.splitlines() if "=" in line
+    )
+    assert env_kv["MIG_GPU0_SLICE_2G"] == "MIG-2g-slot0"
+    assert env_kv["MIG_GPU0_SLICE_1G_A"] == "MIG-1g-slot2"
+    assert env_kv["MIG_GPU0_SLICE_1G_B"] == "MIG-1g-slot3"
+    assert env_kv["MIG_GPU0_SLICE_3G"] == "MIG-3g-slot4"
+
+    # Case 5: CUDA_BOX_SKIP_MIG_APPLY=1 skips -mig/-dci/-dgi/-cgi while still mapping UUIDs
+    log5 = tmp_path / "case5.log"
+    res5 = subprocess.run(
+        ["bash", str(mig4_dir / "00_setup_hypervisor.sh")],
+        env={**base_env, "MOCK_LOG": str(log5), "CUDA_BOX_SKIP_MIG_APPLY": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res5.returncode == 0, res5.stderr
+    log5_text = log5.read_text(encoding="utf-8")
+    assert "-cgi" not in log5_text
+    assert "-dgi" not in log5_text
+
+    # Case 6: Idempotent 01_teardown_hypervisor.sh runs cleanly twice
+    log6 = tmp_path / "case6.log"
+    for _ in range(2):
+        res_td = subprocess.run(
+            ["bash", str(mig4_dir / "01_teardown_hypervisor.sh")],
+            env={**base_env, "MOCK_LOG": str(log6), "MOCK_HAS_LGI": "0"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_td.returncode == 0, res_td.stderr
+
+    # Case 7: MPS host launch on GPU index > 0 (GPU 3 in hybrid_4x_h100nvl_pair_mig_mps.yaml)
+    hybrid_cfg = load_stack_config(STACKS_DIR / "hybrid_4x_h100nvl_pair_mig_mps.yaml")
+    hybrid_plan = plan_stack(hybrid_cfg)
+    hybrid_dir = tmp_path / "hybrid_deploy"
+    emit_stack_artifacts(hybrid_cfg, hybrid_plan, hybrid_dir, fmt="all")
+    mps_launch_text = (hybrid_dir / "launch_router_32b_awq.sh").read_text(encoding="utf-8")
+    assert "export CUDA_VISIBLE_DEVICES='0'" in mps_launch_text
+    assert "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT='0=" in mps_launch_text
+    hybrid_setup_text = (hybrid_dir / "00_setup_hypervisor.sh").read_text(encoding="utf-8")
+    assert "CUDA_VISIBLE_DEVICES=3" in hybrid_setup_text
+    assert "echo get_server_list" in hybrid_setup_text

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import stat
 from pathlib import Path
@@ -22,6 +23,204 @@ from cuda_box.planner.schema import (
 EmitFormat = Literal["all", "compose", "scripts"]
 _VALID_FORMATS: tuple[str, ...] = ("all", "compose", "scripts")
 
+_MIG_BASH_HELPERS: tuple[str, ...] = (
+    "check_gpu_quiesced() {",
+    '  local gpu_idx="$1"',
+    "  local apps",
+    '  if ! apps="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader -i "$gpu_idx" 2>&1)"; then',
+    '    echo "[cuda-box] ERROR: Failed to query compute apps on GPU ${gpu_idx}: ${apps}" >&2',
+    "    exit 1",
+    "  fi",
+    '  local trimmed="${apps//[[:space:]]/}"',
+    '  if [[ -n "$trimmed" ]]; then',
+    '    if [[ "${CUDA_BOX_FORCE_MIG_RESET}" == "1" ]]; then',
+    '      echo "[cuda-box] WARN: Active compute processes on GPU ${gpu_idx}; continuing because CUDA_BOX_FORCE_MIG_RESET=1:" >&2',
+    '      printf "%s\\n" "$apps" >&2',
+    "    else",
+    '      echo "[cuda-box] ERROR: GPU ${gpu_idx} has active compute processes; refusing MIG state change:" >&2',
+    '      printf "%s\\n" "$apps" >&2',
+    '      echo "[cuda-box] Remediation: stop workloads on GPU ${gpu_idx} or re-run with CUDA_BOX_FORCE_MIG_RESET=1." >&2',
+    "      exit 1",
+    "    fi",
+    "  fi",
+    "}",
+    "",
+    "query_mig_modes() {",
+    '  local gpu_idx="$1"',
+    "  local out",
+    '  if ! out="$(nvidia-smi --query-gpu=mig.mode.current,mig.mode.pending --format=csv,noheader -i "$gpu_idx" 2>&1)"; then',
+    '    echo "[cuda-box] ERROR: Failed to query MIG mode on GPU ${gpu_idx}: ${out}" >&2',
+    "    exit 1",
+    "  fi",
+    '  printf "%s\\n" "$out" | head -n 1',
+    "}",
+    "",
+    "verify_mig_mode_active() {",
+    '  local gpu_idx="$1"',
+    '  local desired="$2"',
+    '  local raw cur pend',
+    '  raw="$(query_mig_modes "$gpu_idx")"',
+    '  cur="$(printf "%s" "$raw" | awk -F"," \'{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); print tolower($1)}\')"',
+    '  pend="$(printf "%s" "$raw" | awk -F"," \'{gsub(/^[ \\t]+|[ \\t]+$/, "", $2); print tolower($2)}\')"',
+    '  if [[ "$cur" == "$desired" ]]; then',
+    "    return 0",
+    "  fi",
+    '  if [[ "${CUDA_BOX_FORCE_MIG_RESET}" == "1" ]]; then',
+    '    echo "[cuda-box] GPU ${gpu_idx} MIG mode is current=${cur}, pending=${pend} (want ${desired}); issuing nvidia-smi --gpu-reset -i ${gpu_idx}..."',
+    '    nvidia-smi --gpu-reset -i "$gpu_idx"',
+    '    raw="$(query_mig_modes "$gpu_idx")"',
+    '    cur="$(printf "%s" "$raw" | awk -F"," \'{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); print tolower($1)}\')"',
+    '    if [[ "$cur" != "$desired" ]]; then',
+    '      echo "[cuda-box] ERROR: GPU ${gpu_idx} MIG mode is still ${cur} after --gpu-reset (want ${desired})." >&2',
+    "      exit 1",
+    "    fi",
+    "    return 0",
+    "  fi",
+    '  echo "[cuda-box] ERROR: GPU ${gpu_idx} requires a GPU reset to activate MIG mode (current=${cur}, pending=${pend}, desired=${desired})." >&2',
+    '  echo "[cuda-box] Remediation: stop all processes using GPU ${gpu_idx} and run \'nvidia-smi --gpu-reset -i ${gpu_idx}\' (or re-run with CUDA_BOX_FORCE_MIG_RESET=1)." >&2',
+    "  exit 1",
+    "}",
+    "",
+    "destroy_existing_mig_instances() {",
+    '  local gpu_idx="$1"',
+    "  local lgi_out",
+    '  if ! lgi_out="$(nvidia-smi mig -lgi -i "$gpu_idx" 2>&1)"; then',
+    '    echo "[cuda-box] ERROR: Failed to list MIG GPU instances on GPU ${gpu_idx}: ${lgi_out}" >&2',
+    "    exit 1",
+    "  fi",
+    '  if printf "%s\\n" "$lgi_out" | grep -qE "^\\|[[:space:]]*${gpu_idx}[[:space:]]+MIG[[:space:]]"; then',
+    '    check_gpu_quiesced "$gpu_idx"',
+    '    nvidia-smi mig -i "$gpu_idx" -dci',
+    '    nvidia-smi mig -i "$gpu_idx" -dgi',
+    "  fi",
+    "}",
+)
+
+_MIG_UUID_MAPPER_PY: str = r"""
+import json
+import re
+import sys
+
+gpu_idx = int(sys.argv[1])
+expected_specs = json.loads(sys.argv[2])
+list_text = sys.argv[3]
+lgi_text = sys.argv[4]
+
+# 1. Parse `nvidia-smi -L` for GPU <gpu_idx>
+list_entries = []
+in_gpu = False
+gpu_hdr_re = re.compile(r"^GPU\s+(\d+)\s*:")
+mig_line_re = re.compile(
+    r"MIG\s+(\S+)\s+Device\s+(\d+)\s*:\s*\(UUID:\s*(MIG-[A-Za-z0-9-]+)\)"
+)
+for raw_line in list_text.splitlines():
+    m_gpu = gpu_hdr_re.match(raw_line.strip())
+    if m_gpu is not None:
+        in_gpu = int(m_gpu.group(1)) == gpu_idx
+        continue
+    if not in_gpu:
+        continue
+    m_mig = mig_line_re.search(raw_line)
+    if m_mig is not None:
+        list_entries.append(
+            {
+                "profile": m_mig.group(1),
+                "device_id": int(m_mig.group(2)),
+                "uuid": m_mig.group(3),
+            }
+        )
+
+# 2. Parse `nvidia-smi mig -lgi -i <gpu_idx>` for exact (profile, gi_id, placement_start:size)
+lgi_entries = []
+lgi_row_re = re.compile(
+    r"^\|\s*(\d+)\s+MIG\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+):(\d+)\s*\|$"
+)
+for raw_line in lgi_text.splitlines():
+    m_row = lgi_row_re.match(raw_line.strip())
+    if m_row is None:
+        continue
+    if int(m_row.group(1)) != gpu_idx:
+        continue
+    lgi_entries.append(
+        {
+            "profile": m_row.group(2),
+            "profile_id": int(m_row.group(3)),
+            "gi_id": int(m_row.group(4)),
+            "start": int(m_row.group(5)),
+            "size": int(m_row.group(6)),
+        }
+    )
+
+if len(list_entries) != len(lgi_entries):
+    sys.stderr.write(
+        f"[cuda-box] ERROR: GPU {gpu_idx} MIG discovery mismatch: nvidia-smi -L found "
+        f"{len(list_entries)} device(s) while nvidia-smi mig -lgi found {len(lgi_entries)} instance(s).\n"
+    )
+    sys.exit(1)
+
+# Pair `-L` entries with `-lgi` rows deterministically without positional misassignment:
+#   (a) exact profile-sequence order if nvidia-smi -L and -lgi enumerate identically;
+#   (b) ascending GI ID order (standard NVML MIG device enumeration);
+#   (c) per-profile bucket pairing sorted by (gi_id, placement_start).
+paired = []
+list_profiles = [e["profile"] for e in list_entries]
+lgi_profiles_raw = [e["profile"] for e in lgi_entries]
+lgi_by_gi = sorted(lgi_entries, key=lambda e: (e["gi_id"], e["start"]))
+lgi_profiles_gi = [e["profile"] for e in lgi_by_gi]
+
+if list_profiles == lgi_profiles_raw:
+    for le, gi in zip(list_entries, lgi_entries):
+        paired.append({**gi, "uuid": le["uuid"], "device_id": le["device_id"]})
+elif list_profiles == lgi_profiles_gi:
+    for le, gi in zip(list_entries, lgi_by_gi):
+        paired.append({**gi, "uuid": le["uuid"], "device_id": le["device_id"]})
+else:
+    by_prof_list = {}
+    for le in sorted(list_entries, key=lambda e: e["device_id"]):
+        by_prof_list.setdefault(le["profile"], []).append(le)
+    by_prof_lgi = {}
+    for gi in lgi_by_gi:
+        by_prof_lgi.setdefault(gi["profile"], []).append(gi)
+    if set(by_prof_list.keys()) != set(by_prof_lgi.keys()) or any(
+        len(by_prof_list[k]) != len(by_prof_lgi[k]) for k in by_prof_list
+    ):
+        sys.stderr.write(
+            f"[cuda-box] ERROR: GPU {gpu_idx} MIG profile multiset mismatch between "
+            f"nvidia-smi -L ({list_profiles}) and nvidia-smi mig -lgi ({lgi_profiles_raw}).\n"
+        )
+        sys.exit(1)
+    for prof_name, le_list in by_prof_list.items():
+        for le, gi in zip(le_list, by_prof_lgi[prof_name]):
+            paired.append({**gi, "uuid": le["uuid"], "device_id": le["device_id"]})
+
+# 3. Match each planned (env_var, profile, start) to its exact discovered MIG instance.
+used_uuids = set()
+assignments = []
+for spec in expected_specs:
+    want_prof = spec["profile"]
+    want_start = int(spec["start"])
+    matches = [
+        inst
+        for inst in paired
+        if inst["profile"] == want_prof
+        and inst["start"] == want_start
+        and inst["uuid"] not in used_uuids
+    ]
+    if len(matches) != 1:
+        sys.stderr.write(
+            f"[cuda-box] ERROR: GPU {gpu_idx} could not uniquely match MIG slice "
+            f"{spec['env_var']} (expected profile={want_prof}, placement_start={want_start}); "
+            f"discovered={[(i['profile'], i['start'], i['uuid']) for i in paired]}.\n"
+        )
+        sys.exit(1)
+    chosen = matches[0]
+    used_uuids.add(chosen["uuid"])
+    assignments.append((spec["env_var"], chosen["uuid"]))
+
+for env_var, uuid in assignments:
+    print(f"{env_var}={uuid}")
+""".strip()
+
 
 def _write_executable(path: Path, content: str) -> None:
     """Write a UTF-8 script and mark it executable (0755)."""
@@ -36,7 +235,7 @@ def _write_executable(path: Path, content: str) -> None:
 
 
 def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult) -> str:
-    """Render 00_setup_hypervisor.sh for host persistence, MIG partitioning, and MPS daemons."""
+    """Render 00_setup_hypervisor.sh with MIG quiesce/reset guards, exact UUID mapping & MPS checks."""
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# SPDX-License-Identifier: Apache-2.0",
@@ -45,14 +244,32 @@ def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult)
         "",
         'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
         'ENV_FILE="${CUDA_BOX_ENV_FILE:-$SCRIPT_DIR/.env.cuda_box}"',
+        'CUDA_BOX_SKIP_MIG_APPLY="${CUDA_BOX_SKIP_MIG_APPLY:-0}"',
+        'CUDA_BOX_FORCE_MIG_RESET="${CUDA_BOX_FORCE_MIG_RESET:-0}"',
         ': > "$ENV_FILE"',
+        "",
+        *_MIG_BASH_HELPERS,
         "",
         'echo "[cuda-box] Enabling NVIDIA persistence mode and disabling kernel NUMA auto-balancing..."',
         "nvidia-smi -pm 1",
         "sysctl -w kernel.numa_balancing=0 || true",
         "",
-        'echo "[cuda-box] Creating isolated SM-keyed JIT cache directories..."',
+        'echo "[cuda-box] Recording host NUMA CPU affinity masks in $ENV_FILE..."',
     ]
+
+    numa_nodes = sorted({vm_res.numa_node for vm_res in plan.vms})
+    for numa_node in numa_nodes:
+        lines.extend(
+            [
+                f'if [[ -r /sys/devices/system/node/node{numa_node}/cpulist ]]; then',
+                f'  CUDA_BOX_NUMA{numa_node}_CPUS="$(tr -d \'\\n\' < /sys/devices/system/node/node{numa_node}/cpulist)"',
+                "else",
+                f'  CUDA_BOX_NUMA{numa_node}_CPUS="0-$(( $(nproc 2>/dev/null || echo 1) - 1 ))"',
+                "fi",
+                f'printf "CUDA_BOX_NUMA{numa_node}_CPUS=%s\\n" "${{CUDA_BOX_NUMA{numa_node}_CPUS}}" >> "$ENV_FILE"',
+            ]
+        )
+    lines.extend(["", 'echo "[cuda-box] Creating isolated SM-keyed JIT cache directories..."'])
 
     jit_dirs: list[str] = []
     for vm_res in plan.vms:
@@ -70,59 +287,86 @@ def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult)
         lines.append(f"mkdir -p {quoted_dirs}")
     lines.append("")
 
-    # Configure non-MIG GPUs first, then MIG_HOST GPUs in exact ascending placement_start order.
+    # Configure non-MIG GPUs first, then MIG_HOST GPUs with quiesce & reset guards.
     for gpu_plan in plan.gpu_plans:
         g = gpu_plan.gpu_index
         if not gpu_plan.mig_enabled:
             lines.extend(
                 [
-                    f'echo "[cuda-box] GPU {g} ({gpu_plan.tenancy_class}): ensuring MIG is disabled..."',
-                    f"nvidia-smi -i {g} -mig 0 || true",
+                    'if [[ "${CUDA_BOX_SKIP_MIG_APPLY}" == "1" ]]; then',
+                    f'  echo "[cuda-box] GPU {g} ({gpu_plan.tenancy_class}): skipping MIG disable (CUDA_BOX_SKIP_MIG_APPLY=1)."',
+                    "else",
+                    f'  echo "[cuda-box] GPU {g} ({gpu_plan.tenancy_class}): verifying MIG is disabled..."',
+                    f'  GPU{g}_MODES="$(query_mig_modes {g})"',
+                    f'  GPU{g}_CUR="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); print tolower($1)}}\')"',
+                    f'  GPU{g}_PEND="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $2); print tolower($2)}}\')"',
+                    f'  if [[ "$GPU{g}_CUR" != "disabled" || "$GPU{g}_PEND" != "disabled" ]]; then',
+                    f"    check_gpu_quiesced {g}",
+                    f"    nvidia-smi -i {g} -mig 0",
+                    f"    verify_mig_mode_active {g} disabled",
+                    "  fi",
+                    "fi",
+                    "",
                 ]
             )
             continue
 
-        cgi_csv = ",".join(gpu_plan.mig_cgi_ordered_profiles)
-        expected_count = len(gpu_plan.mig_placements)
+        cgi_specs = [
+            f"{placement.profile_name}:{placement.placement_start}"
+            for placement in gpu_plan.mig_placements
+        ]
+        cgi_csv = ",".join(cgi_specs)
+        expected_specs_json = json.dumps(
+            [
+                {
+                    "env_var": mig_slice_env_var(g, placement.slice_id),
+                    "profile": placement.profile_name,
+                    "start": placement.placement_start,
+                }
+                for placement in gpu_plan.mig_placements
+            ],
+            separators=(",", ":"),
+        )
         lines.extend(
             [
-                f'echo "[cuda-box] GPU {g} (MIG_HOST): enabling MIG and creating slices [{cgi_csv}]..."',
-                f"nvidia-smi -i {g} -mig 1",
-                f"nvidia-smi mig -i {g} -dci || true",
-                f"nvidia-smi mig -i {g} -dgi || true",
-                f"nvidia-smi mig -i {g} -cgi {shlex.quote(cgi_csv)} -C",
-                f"mapfile -t GPU{g}_MIG_UUIDS < <(",
-                "  nvidia-smi -L | awk '",
-                f"    /^GPU {g}:/ {{ in_gpu=1; next }}",
-                "    /^GPU [0-9]+:/ { in_gpu=0 }",
-                "    in_gpu && /MIG-/ {",
-                "      if (match($0, /MIG-[A-Za-z0-9-]+/)) {",
-                "        print substr($0, RSTART, RLENGTH)",
-                "      }",
-                "    }",
-                "  '",
-                ")",
-                f'if [[ "${{#GPU{g}_MIG_UUIDS[@]}}" -lt {expected_count} ]]; then',
-                f'  echo "[cuda-box] ERROR: Expected {expected_count} MIG UUIDs on GPU {g}, '
-                f'found ${{#GPU{g}_MIG_UUIDS[@]}}." >&2',
+                'if [[ "${CUDA_BOX_SKIP_MIG_APPLY}" == "1" ]]; then',
+                f'  echo "[cuda-box] GPU {g} (MIG_HOST): skipping MIG apply (CUDA_BOX_SKIP_MIG_APPLY=1); discovering existing MIG slices..."',
+                "else",
+                f'  echo "[cuda-box] GPU {g} (MIG_HOST): enabling MIG and creating slices [{cgi_csv}]..."',
+                f'  GPU{g}_MODES="$(query_mig_modes {g})"',
+                f'  GPU{g}_CUR="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); print tolower($1)}}\')"',
+                f'  GPU{g}_PEND="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $2); print tolower($2)}}\')"',
+                f'  if [[ "$GPU{g}_CUR" != "enabled" || "$GPU{g}_PEND" != "enabled" ]]; then',
+                f"    check_gpu_quiesced {g}",
+                f"    nvidia-smi -i {g} -mig 1",
+                "  fi",
+                f"  verify_mig_mode_active {g} enabled",
+                f"  destroy_existing_mig_instances {g}",
+                f"  check_gpu_quiesced {g}",
+                f"  nvidia-smi mig -i {g} -cgi {shlex.quote(cgi_csv)} -C",
+                "fi",
+                f'if ! GPU{g}_LIST_OUT="$(nvidia-smi -L 2>&1)"; then',
+                f'  echo "[cuda-box] ERROR: nvidia-smi -L failed on GPU {g}: ${{GPU{g}_LIST_OUT}}" >&2',
                 "  exit 1",
                 "fi",
+                f'if ! GPU{g}_LGI_OUT="$(nvidia-smi mig -lgi -i {g} 2>&1)"; then',
+                f'  echo "[cuda-box] ERROR: nvidia-smi mig -lgi -i {g} failed: ${{GPU{g}_LGI_OUT}}" >&2',
+                "  exit 1",
+                "fi",
+                f'GPU{g}_MIG_MAP="$(python3 - {g} {shlex.quote(expected_specs_json)} "$GPU{g}_LIST_OUT" "$GPU{g}_LGI_OUT" <<\'PY\'',
+                _MIG_UUID_MAPPER_PY,
+                "PY",
+                ')"',
+                'while IFS="=" read -r mig_key mig_val; do',
+                '  [[ -z "$mig_key" ]] && continue',
+                '  export "${mig_key}=${mig_val}"',
+                '  printf "%s=%s\\n" "$mig_key" "$mig_val" >> "$ENV_FILE"',
+                f'done <<< "$GPU{g}_MIG_MAP"',
+                "",
             ]
         )
-        for idx, placement in enumerate(gpu_plan.mig_placements):
-            env_name = mig_slice_env_var(g, placement.slice_id)
-            lines.append(
-                f'{env_name}="${{GPU{g}_MIG_UUIDS[{idx}]}}"'
-            )
-            lines.append(
-                f'export {env_name}'
-            )
-            lines.append(
-                f'printf "%s=%s\\n" {shlex.quote(env_name)} "${{{env_name}}}" >> "$ENV_FILE"'
-            )
-        lines.append("")
 
-    # Start isolated nvidia-cuda-mps-control daemons per MPS / MPS_ON_MIG domain.
+    # Start isolated nvidia-cuda-mps-control daemons per MPS / MPS_ON_MIG domain with readiness check.
     mps_domains = [
         dom
         for dom in plan.memory_domains
@@ -155,16 +399,84 @@ def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult)
                         f"CUDA_MPS_LOG_DIRECTORY={q_log} "
                         "nvidia-cuda-mps-control -d"
                     ),
+                    f"if ! echo get_server_list | CUDA_MPS_PIPE_DIRECTORY={q_pipe} nvidia-cuda-mps-control >/dev/null 2>&1; then",
+                    f'  echo "[cuda-box] ERROR: MPS control daemon failed readiness check for {dom.domain_id} ({pipe_dir})." >&2',
+                    "  exit 1",
+                    "fi",
                 ]
             )
         lines.append("")
 
-    lines.append('echo "[cuda-box] Hypervisor host setup complete. MIG UUID map written to $ENV_FILE"')
+    lines.append('echo "[cuda-box] Hypervisor host setup complete. MIG UUID & NUMA map written to $ENV_FILE"')
+    return "\n".join(lines) + "\n"
+
+
+def _render_teardown_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult) -> str:
+    """Render idempotent 01_teardown_hypervisor.sh to stop MPS daemons and safely restore MIG state."""
+    lines: list[str] = [
+        "#!/usr/bin/env bash",
+        "# SPDX-License-Identifier: Apache-2.0",
+        f"# Auto-generated idempotent hypervisor teardown for stack: {plan.stack_name} ({plan.sku.value})",
+        "set -euo pipefail",
+        "",
+        'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+        'ENV_FILE="${CUDA_BOX_ENV_FILE:-$SCRIPT_DIR/.env.cuda_box}"',
+        'CUDA_BOX_SKIP_MIG_RESET="${CUDA_BOX_SKIP_MIG_RESET:-0}"',
+        'CUDA_BOX_FORCE_MIG_RESET="${CUDA_BOX_FORCE_MIG_RESET:-0}"',
+        "",
+        *_MIG_BASH_HELPERS,
+        "",
+    ]
+
+    mps_domains = [
+        dom
+        for dom in plan.memory_domains
+        if dom.partition_mode in (PartitionMode.MPS, PartitionMode.MPS_ON_MIG)
+    ]
+    if mps_domains:
+        lines.append('echo "[cuda-box] Stopping isolated NVIDIA MPS control daemons..."')
+        for dom in mps_domains:
+            pipe_dir = f"{config.mps_pipe_root.rstrip('/')}/{dom.domain_id}"
+            q_pipe = shlex.quote(pipe_dir)
+            lines.append(
+                f"echo quit | CUDA_MPS_PIPE_DIRECTORY={q_pipe} nvidia-cuda-mps-control 2>/dev/null || true"
+            )
+        lines.append("")
+
+    mig_gpus = [gp.gpu_index for gp in plan.gpu_plans if gp.mig_enabled]
+    if mig_gpus:
+        lines.append('if [[ "${CUDA_BOX_SKIP_MIG_RESET}" == "1" ]]; then')
+        lines.append('  echo "[cuda-box] Skipping MIG teardown (CUDA_BOX_SKIP_MIG_RESET=1)."')
+        lines.append("else")
+        for g in mig_gpus:
+            lines.extend(
+                [
+                    f'  echo "[cuda-box] GPU {g}: tearing down MIG instances and restoring MIG=0..."',
+                    f"  destroy_existing_mig_instances {g}",
+                    f'  GPU{g}_MODES="$(query_mig_modes {g})"',
+                    f'  GPU{g}_CUR="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $1); print tolower($1)}}\')"',
+                    f'  GPU{g}_PEND="$(printf "%s" "$GPU{g}_MODES" | awk -F"," \'{{gsub(/^[ \\t]+|[ \\t]+$/, "", $2); print tolower($2)}}\')"',
+                    f'  if [[ "$GPU{g}_CUR" != "disabled" || "$GPU{g}_PEND" != "disabled" ]]; then',
+                    f"    check_gpu_quiesced {g}",
+                    f"    nvidia-smi -i {g} -mig 0",
+                    f"    verify_mig_mode_active {g} disabled",
+                    "  fi",
+                ]
+            )
+        lines.append("fi")
+        lines.append("")
+
+    lines.extend(
+        [
+            'rm -f "$ENV_FILE"',
+            'echo "[cuda-box] Hypervisor teardown complete."',
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
 def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> str:
-    """Render valid docker-compose.yml with zero GPU double-remapping and MPS/JIT mounts."""
+    """Render hardened Compose v2 docker-compose.yml with loopback bind, healthcheck & NUMA cpuset."""
     services: dict[str, dict[str, Any]] = {}
 
     for vm_res in plan.vms:
@@ -174,16 +486,21 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
 
         if is_mig:
             slice_id = vm_res.mig_slice_id or vm_res.vm_id
-            nvidia_visible = f"${{{mig_slice_env_var(vm_res.gpu_indices[0], slice_id)}}}"
+            mig_ref = f"${{{mig_slice_env_var(vm_res.gpu_indices[0], slice_id)}}}"
+            nvidia_visible = mig_ref
+            device_ids = [mig_ref]
         else:
             nvidia_visible = ",".join(str(g) for g in vm_res.gpu_indices)
+            device_ids = [str(g) for g in vm_res.gpu_indices]
 
         # Inside the container, NVIDIA Container Toolkit remaps exposed GPUs to 0..N-1.
         container_cuda_visible = ",".join(str(i) for i in range(gpu_count))
 
         env_map: dict[str, str] = {
             "NVIDIA_VISIBLE_DEVICES": nvidia_visible,
+            "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
             "CUDA_VISIBLE_DEVICES": container_cuda_visible,
+            "SGLANG_API_KEY": "${SGLANG_API_KEY:-}",
         }
         for key, value in vm_res.env_vars.items():
             if key == "CUDA_VISIBLE_DEVICES":
@@ -196,29 +513,63 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
             mps_pipe_dir = vm_res.env_vars["CUDA_MPS_PIPE_DIRECTORY"]
             volumes.append(f"{mps_pipe_dir}:{mps_pipe_dir}")
 
-        if gpu_count >= 4:
-            shm_size = "16gb"
-        elif gpu_count == 2:
-            shm_size = "8gb"
-        else:
-            shm_size = "4gb"
-
         port_idx = vm_res.launch_command.index("--port")
         http_port = vm_res.launch_command[port_idx + 1]
+        use_host_ipc = is_mps or (
+            vm_res.partition_mode == PartitionMode.EXCLUSIVE and gpu_count > 1
+        )
+
+        # Wrapper injects optional --api-key when SGLANG_API_KEY is non-empty without passing empty key.
+        compose_cmd: list[str] = [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'if [[ -n "${SGLANG_API_KEY:-}" ]]; then exec "$@" --api-key "$SGLANG_API_KEY"; else exec "$@"; fi',
+            "--",
+            *vm_res.launch_command,
+        ]
 
         service_def: dict[str, Any] = {
             "image": plan.cuda_image,
             "container_name": f"cuda-box-{vm_res.vm_id}",
-            "runtime": "nvidia",
-            "shm_size": shm_size,
-            "ports": [f"{http_port}:{http_port}"],
+            "cpuset": f"${{CUDA_BOX_NUMA{vm_res.numa_node}_CPUS:-0}}",
+            "ports": [f"${{CUDA_BOX_BIND_HOST:-127.0.0.1}}:{http_port}:{http_port}"],
             "environment": env_map,
             "volumes": volumes,
-            "command": list(vm_res.launch_command),
+            "command": compose_cmd,
+            "healthcheck": {
+                "test": [
+                    "CMD-SHELL",
+                    (
+                        f"python3 -c \"import urllib.request; "
+                        f"urllib.request.urlopen('http://127.0.0.1:{http_port}/health', timeout=3)\""
+                    ),
+                ],
+                "interval": "15s",
+                "timeout": "5s",
+                "retries": 5,
+                "start_period": "60s",
+            },
+            "deploy": {
+                "resources": {
+                    "reservations": {
+                        "devices": [
+                            {
+                                "driver": "nvidia",
+                                "device_ids": device_ids,
+                                "capabilities": ["gpu"],
+                            }
+                        ]
+                    }
+                }
+            },
             "restart": "unless-stopped",
         }
-        if is_mps or (vm_res.partition_mode == PartitionMode.EXCLUSIVE and gpu_count > 1):
+        if use_host_ipc:
             service_def["ipc"] = "host"
+        else:
+            service_def["shm_size"] = "4gb"
 
         services[vm_res.vm_id] = service_def
 
@@ -233,8 +584,10 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
 
 
 def _render_launch_script(vm_res: VmPlanResult) -> str:
-    """Render host-executable launch_<vm_id>.sh with .env.cuda_box sourcing and NUMA pinning."""
-    is_mig = vm_res.partition_mode in (PartitionMode.MIG, PartitionMode.MPS_ON_MIG)
+    """Render host-executable launch_<vm_id>.sh with .env.cuda_box sourcing, MPS ordinal fix & NUMA pinning."""
+    is_mig = vm_res.partition_mode == PartitionMode.MIG
+    is_mps = vm_res.partition_mode == PartitionMode.MPS
+    is_mps_on_mig = vm_res.partition_mode == PartitionMode.MPS_ON_MIG
 
     lines: list[str] = [
         "#!/usr/bin/env bash",
@@ -277,6 +630,22 @@ def _render_launch_script(vm_res: VmPlanResult) -> str:
         lines.append(
             f'export CUDA_VISIBLE_DEVICES="${{{mig_var}:?Run 00_setup_hypervisor.sh to populate .env.cuda_box}}"'
         )
+    elif is_mps_on_mig:
+        slice_id = vm_res.mig_slice_id or vm_res.vm_id
+        mig_var = mig_slice_env_var(vm_res.gpu_indices[0], slice_id)
+        lines.append(
+            f': "${{{mig_var}:?Run 00_setup_hypervisor.sh to populate .env.cuda_box}}"'
+        )
+        lines.append(
+            f"# MPS-on-MIG daemon scopes physical GPU {vm_res.gpu_indices[0]} MIG slice to ordinal 0"
+        )
+        lines.append("export CUDA_VISIBLE_DEVICES='0'")
+    elif is_mps:
+        lines.append(
+            f"# Host MPS daemon scopes physical GPU {vm_res.gpu_indices[0]} to remapped ordinal 0 "
+            "(matching CUDA_MPS_PINNED_DEVICE_MEM_LIMIT='0=...')"
+        )
+        lines.append("export CUDA_VISIBLE_DEVICES='0'")
     else:
         phys_gpus = ",".join(str(g) for g in vm_res.gpu_indices)
         lines.append(f"export CUDA_VISIBLE_DEVICES={shlex.quote(phys_gpus)}")
@@ -285,10 +654,15 @@ def _render_launch_script(vm_res: VmPlanResult) -> str:
     lines.extend(
         [
             "",
+            f"set -- {cmd_str}",
+            'if [[ -n "${SGLANG_API_KEY:-}" ]]; then',
+            '  set -- "$@" --api-key "$SGLANG_API_KEY"',
+            "fi",
+            "",
             "if command -v numactl >/dev/null 2>&1; then",
-            f"  exec numactl --cpunodebind={vm_res.numa_node} --membind={vm_res.numa_node} {cmd_str}",
+            f'  exec numactl --cpunodebind={vm_res.numa_node} --membind={vm_res.numa_node} "$@"',
             "else",
-            f"  exec {cmd_str}",
+            '  exec "$@"',
             "fi",
         ]
     )
@@ -302,7 +676,7 @@ def emit_stack_artifacts(
     fmt: EmitFormat = "all",
     allow_degraded: bool = True,
 ) -> list[Path]:
-    """Emit verified deployment artifacts (plan.json, setup script, compose, launch scripts).
+    """Emit verified deployment artifacts (plan.json, setup/teardown scripts, compose, launch scripts).
 
     Refuses with ValueError if the plan is infeasible or contains degraded compute
     when allow_degraded=False.
@@ -337,6 +711,10 @@ def emit_stack_artifacts(
     setup_sh_path = target_dir / "00_setup_hypervisor.sh"
     _write_executable(setup_sh_path, _render_setup_hypervisor_sh(config, plan))
     emitted.append(setup_sh_path)
+
+    teardown_sh_path = target_dir / "01_teardown_hypervisor.sh"
+    _write_executable(teardown_sh_path, _render_teardown_hypervisor_sh(config, plan))
+    emitted.append(teardown_sh_path)
 
     if fmt in ("compose", "all"):
         compose_path = target_dir / "docker-compose.yml"

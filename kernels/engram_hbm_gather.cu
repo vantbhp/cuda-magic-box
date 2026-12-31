@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-// DeepSeek Engram HBM streaming gather kernel (v0.1.0-gate1, RT-07, RT-08).
+// DeepSeek Engram HBM streaming gather kernel (v0.1.1-gate1, RT-07, RT-08).
 // Unified entrypoint supporting BF16, FP16, and OCP FP8 E4M3FN tables, fused
 // NONE/SILU/SIGMOID gating, COLUMN/ROW sharding, prehashed or SplitMix64 keys,
 // 128-bit streaming loads (__ldcs -> LDG.E.EF.128 / LDG.E.128) & 128-bit BF16
-// stores (STG.E.128), 0 B static SMEM, 0 spills, no pointer-to-integer casts.
+// stores (STG.E.128), 0 B static SMEM, 0 spills, overflow-safe shard indexing,
+// and 16-byte pointer alignment guards preserving global address space (SASS-05).
 
 #include <cstdint>
 
 #include "include/cmb_math_core.hpp"
 
 namespace {
+
+template <typename T>
+__device__ __forceinline__ bool is_aligned_16(const T* ptr) noexcept {
+    return (reinterpret_cast<uintptr_t>(ptr) & static_cast<uintptr_t>(0xFu)) == 0u;
+}
 
 __device__ __forceinline__ uint4 pack_bf16x8(
     uint16_t b0,
@@ -103,36 +109,44 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
     uint32_t use_prehashed,
     uint32_t aligned_16) {
     const uint32_t token_idx = blockIdx.x;
-    if (token_idx >= num_tokens || hidden_dim == 0u) {
+    if (token_idx >= num_tokens || hidden_dim == 0u || out_bf16 == nullptr) {
         return;
     }
 
     const uint32_t tid = threadIdx.x;
     const uint64_t out_row_off = static_cast<uint64_t>(token_idx) * static_cast<uint64_t>(hidden_dim);
+    const bool out_aligned_16 = (aligned_16 != 0u) && is_aligned_16(out_bf16);
 
-    // Resolve global -> local row mapping under COLUMN or ROW sharding.
+    // Resolve global -> local row mapping under COLUMN or ROW sharding with uint64_t overflow guards.
     bool owns_row = false;
     uint64_t local_row = 0ULL;
-    if (local_table_rows > 0ULL && shard_count > 0u) {
-        const uint64_t total_rows =
-            (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW))
-                ? (local_table_rows * static_cast<uint64_t>(shard_count))
-                : local_table_rows;
-        const uint64_t raw_key = token_keys[token_idx];
-        const uint64_t global_row =
-            (use_prehashed != 0u)
-                ? raw_key
-                : (cmb::splitmix64(raw_key ^ hash_salt) % total_rows);
-
-        if (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW)) {
-            const uint64_t row_start = local_table_rows * static_cast<uint64_t>(shard_rank);
-            const uint64_t row_end = row_start + local_table_rows;
-            if (global_row >= row_start && global_row < row_end) {
-                owns_row = true;
-                local_row = global_row - row_start;
+    if (local_table_rows > 0ULL && shard_count > 0u && token_keys != nullptr && table_bytes != nullptr) {
+        const bool is_row_shard = (shard_mode == static_cast<uint32_t>(cmb::ShardMode::ROW));
+        bool shard_bounds_valid = true;
+        uint64_t total_rows = local_table_rows;
+        if (is_row_shard) {
+            const uint64_t sc64 = static_cast<uint64_t>(shard_count);
+            constexpr uint64_t kMaxU64 = ~static_cast<uint64_t>(0ULL);
+            if (shard_rank >= shard_count || local_table_rows > (kMaxU64 / sc64)) {
+                shard_bounds_valid = false;
+            } else {
+                total_rows = local_table_rows * sc64;
             }
-        } else {
-            if (global_row < local_table_rows) {
+        }
+        if (shard_bounds_valid && total_rows > 0ULL) {
+            const uint64_t raw_key = token_keys[token_idx];
+            const uint64_t global_row =
+                (use_prehashed != 0u)
+                    ? raw_key
+                    : (cmb::splitmix64(raw_key ^ hash_salt) % total_rows);
+
+            if (is_row_shard) {
+                const uint64_t row_start = local_table_rows * static_cast<uint64_t>(shard_rank);
+                if (global_row >= row_start && (global_row - row_start) < local_table_rows) {
+                    owns_row = true;
+                    local_row = global_row - row_start;
+                }
+            } else if (global_row < local_table_rows) {
                 owns_row = true;
                 local_row = global_row;
             }
@@ -141,7 +155,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
 
     // Row-shard miss or OOB key: emit exact +0.0 BF16 ready for cross-rank AllReduce(SUM).
     if (!owns_row) {
-        if (aligned_16 != 0u && ((hidden_dim & 7u) == 0u)) {
+        if (out_aligned_16 && ((hidden_dim & 7u) == 0u)) {
             const uint32_t n_vec = hidden_dim >> 3u;
             uint4* __restrict__ out_u4 = reinterpret_cast<uint4*>(out_bf16 + out_row_off);
             const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
@@ -155,6 +169,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
         }
         return;
     }
+
+    const bool ptrs_aligned_16 = out_aligned_16 && is_aligned_16(table_bytes);
 
     const bool has_row_scale = (row_scales != nullptr);
     const float row_scale = has_row_scale ? row_scales[local_row] : 1.0f;
@@ -170,7 +186,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
 
     if (dtype_mode == static_cast<uint32_t>(cmb::DtypeMode::BF16)) {
         const uint64_t row_byte_off = local_row * static_cast<uint64_t>(hidden_dim) * 2ULL;
-        if (aligned_16 != 0u && ((hidden_dim & 7u) == 0u)) {
+        if (ptrs_aligned_16 && ((hidden_dim & 7u) == 0u)) {
             const uint32_t n_vec = hidden_dim >> 3u;
             const uint4* __restrict__ src_u4 =
                 reinterpret_cast<const uint4*>(table_bytes + row_byte_off);
@@ -215,7 +231,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
 
     if (dtype_mode == static_cast<uint32_t>(cmb::DtypeMode::FP16)) {
         const uint64_t row_byte_off = local_row * static_cast<uint64_t>(hidden_dim) * 2ULL;
-        if (aligned_16 != 0u && ((hidden_dim & 7u) == 0u)) {
+        if (ptrs_aligned_16 && ((hidden_dim & 7u) == 0u)) {
             const uint32_t n_vec = hidden_dim >> 3u;
             const uint4* __restrict__ src_u4 =
                 reinterpret_cast<const uint4*>(table_bytes + row_byte_off);
@@ -260,7 +276,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
 
     // DtypeMode::FP8_OCP_E4M3 (1 byte/elem: 1x uint4 load = 16 FP8 -> 2x uint4 BF16 stores)
     const uint64_t row_byte_off = local_row * static_cast<uint64_t>(hidden_dim);
-    if (aligned_16 != 0u && ((hidden_dim & 15u) == 0u)) {
+    if (ptrs_aligned_16 && ((hidden_dim & 15u) == 0u)) {
         const uint32_t n_vec16 = hidden_dim >> 4u;
         const uint4* __restrict__ src_u4 =
             reinterpret_cast<const uint4*>(table_bytes + row_byte_off);

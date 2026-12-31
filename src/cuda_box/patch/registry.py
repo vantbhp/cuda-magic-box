@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
+import importlib.metadata
+import inspect
+import re
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -12,6 +16,94 @@ from typing import Any
 
 from cuda_box.patch.killswitch import PatchConfig
 from cuda_box.planner.schema import SmArch, StrictModel
+
+_VERSION_INT_RE = re.compile(r"\d+")
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
+    parts = _VERSION_INT_RE.findall(raw.strip())
+    if not parts:
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _compare_version_tuples(lhs: tuple[int, ...], rhs: tuple[int, ...]) -> int:
+    max_len = max(len(lhs), len(rhs))
+    a = lhs + (0,) * (max_len - len(lhs))
+    b = rhs + (0,) * (max_len - len(rhs))
+    if a < b:
+        return -1
+    if a > b:
+        return 1
+    return 0
+
+
+def _verify_target_contract(
+    spec: PatchSpec,
+    target_obj: object,
+    target_fn: Callable[..., Any],
+) -> str | None:
+    """Fail-closed package version, inspect.signature, and source SHA-256 verification.
+
+    Returns None when all configured contract checks pass, or a deterministic
+    mismatch status string on failure.
+    """
+    if (
+        spec.expected_package is not None
+        or spec.min_version is not None
+        or spec.max_version is not None
+    ):
+        raw_version: str | None = None
+        if spec.version_resolver is not None:
+            try:
+                raw_version = spec.version_resolver(spec.expected_package or "")
+            except Exception:
+                raw_version = None
+        elif spec.expected_package is not None:
+            try:
+                raw_version = importlib.metadata.version(spec.expected_package)
+            except importlib.metadata.PackageNotFoundError:
+                raw_version = getattr(target_obj, "__version__", None)
+                if not isinstance(raw_version, str):
+                    raw_version = None
+        else:
+            cand = getattr(target_obj, "__version__", None)
+            raw_version = cand if isinstance(cand, str) else None
+
+        if raw_version is None:
+            return "version_mismatch"
+
+        actual_ver = _parse_version_tuple(raw_version)
+        if actual_ver is None:
+            return "version_mismatch"
+        if spec.min_version is not None:
+            min_ver = _parse_version_tuple(spec.min_version)
+            if min_ver is None or _compare_version_tuples(actual_ver, min_ver) < 0:
+                return "version_mismatch"
+        if spec.max_version is not None:
+            max_ver = _parse_version_tuple(spec.max_version)
+            if max_ver is None or _compare_version_tuples(actual_ver, max_ver) > 0:
+                return "version_mismatch"
+
+    if spec.expected_params is not None:
+        try:
+            sig = inspect.signature(target_fn)
+        except (TypeError, ValueError):
+            return "signature_mismatch"
+        missing = [p for p in spec.expected_params if p not in sig.parameters]
+        if missing:
+            return "signature_mismatch"
+
+    if spec.target_sha256 is not None:
+        try:
+            source = inspect.getsource(target_fn)
+        except (OSError, TypeError):
+            return "checksum_mismatch"
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+        if digest.lower() != spec.target_sha256.strip().lower():
+            return "checksum_mismatch"
+
+    return None
 
 SUPPORTED_CUDA_ARCHES: frozenset[str] = frozenset(
     {SmArch.SM_90A.value, SmArch.SM_100A.value, SmArch.SM_103A.value}
@@ -233,6 +325,12 @@ class PatchSpec:
     precondition_check: Callable[..., bool] | None = None
     cuda_graph_guard: CudaGraphGuard | None = None
     guard_context_extractor: Callable[..., dict[str, Any]] | None = None
+    expected_package: str | None = None
+    min_version: str | None = None
+    max_version: str | None = None
+    expected_params: tuple[str, ...] | None = None
+    target_sha256: str | None = None
+    version_resolver: Callable[[str], str | None] | None = None
 
 
 @dataclass
@@ -402,6 +500,23 @@ class PatchRegistry:
                 if getattr(current_fn, "_cuda_box_patch_name", None) == name:
                     existing.status = desired_status
                     results.append(existing)
+                    continue
+
+                # Fail-closed version / inspect.signature / SHA-256 contract verification.
+                mismatch_status = _verify_target_contract(spec, target_obj, current_fn)
+                if mismatch_status is not None:
+                    handle = PatchHandle(
+                        name=name,
+                        target_object=None,
+                        target_attr=spec.target_attr,
+                        original_fn=None,
+                        wrapped_fn=None,
+                        active=False,
+                        status=mismatch_status,
+                        telemetry=telemetry,
+                    )
+                    self._handles[name] = handle
+                    results.append(handle)
                     continue
 
                 wrapped_fn = self._build_failsafe_wrapper(spec, current_fn, telemetry)

@@ -5,7 +5,7 @@ Implements the five canonical Gate-1 verification rules (SASS-01 through SASS-05
   - SASS-01: Target architecture (sm_90a / sm_100a / sm_103a), Warp32, non-empty SASS.
   - SASS-02: Zero local-memory spills (stack_frame == spill_stores == spill_loads ==
              lmem == 0 and STL == LDL == 0).
-  - SASS-03: Register budget (<= max_regs, default 96) and theoretical occupancy floor
+  - SASS-03: Register budget (<= max_regs, default 128) and theoretical occupancy floor
              (>= min_occupancy, default 25.0%) using the exact Hopper/Blackwell
              4-subpartition register-file allocation formula.
   - SASS-04: Static shared memory budget (<= 49152 B default, <= 232448 B arch cap).
@@ -748,10 +748,8 @@ def audit_sass_and_resources(
     resource_source: Literal["ptxas_log", "cuobjdump_res_usage", "none"]
     resources_map: dict[str, PtxasKernelStats]
     if ptxas_log_text is not None:
+        # Strict arch match: never silently accept ptxas resource logs compiled for another SM arch.
         resources_map = parse_ptxas_log(ptxas_log_text, target_arch=sm_arch)
-        if not resources_map:
-            # Fallback without arch filter in case log omitted arch suffix
-            resources_map = parse_ptxas_log(ptxas_log_text, target_arch=None)
         resource_source = "ptxas_log" if resources_map else "none"
     elif res_usage_text is not None:
         resources_map = parse_cuobjdump_res_usage(res_usage_text)
@@ -813,14 +811,20 @@ def audit_sass_and_resources(
     )
 
 
-def _run_cuobjdump(args: list[str]) -> str:
-    """Invoke `cuobjdump` and return stdout, raising RuntimeError on failure."""
-    proc = subprocess.run(
-        ["cuobjdump", *args],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+def _run_cuobjdump(args: list[str], *, timeout: int = 60) -> str:
+    """Invoke `cuobjdump` with a bounded timeout and return stdout, raising RuntimeError on failure."""
+    try:
+        proc = subprocess.run(
+            ["cuobjdump", *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"cuobjdump {' '.join(args)} timed out after {timeout}s."
+        ) from exc
     if proc.returncode != 0:
         raise RuntimeError(
             f"cuobjdump {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}"

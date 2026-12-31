@@ -8,10 +8,12 @@ import sys
 from pathlib import Path
 
 SPDX_TOKEN = "SPDX-License-Identifier: Apache-2.0"
-TARGET_DIRS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "configs", ".github")
+TARGET_DIRS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "configs", "docker", ".github")
+TARGET_FILES: tuple[str, ...] = ("pyproject.toml", ".gitleaks.toml")
 TARGET_EXTENSIONS: frozenset[str] = frozenset(
-    {".py", ".sh", ".cu", ".cuh", ".hpp", ".cpp", ".yaml", ".yml"}
+    {".py", ".sh", ".cu", ".cuh", ".hpp", ".cpp", ".yaml", ".yml", ".toml", ".txt"}
 )
+TARGET_FILENAMES: frozenset[str] = frozenset({"Dockerfile.cuda-offline"})
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
@@ -33,6 +35,12 @@ def check_spdx_headers(root: Path) -> tuple[int, list[str]]:
     """Return (checked_file_count, missing_relative_paths)."""
     checked = 0
     missing: list[str] = []
+    targets: list[Path] = []
+
+    for rel_file in TARGET_FILES:
+        candidate = root / rel_file
+        if candidate.is_file():
+            targets.append(candidate)
 
     for rel_dir in TARGET_DIRS:
         base = root / rel_dir
@@ -44,12 +52,14 @@ def check_spdx_headers(root: Path) -> tuple[int, list[str]]:
             rel_parts = path.relative_to(root).parts
             if any(part in SKIP_DIR_NAMES for part in rel_parts):
                 continue
-            if path.suffix.lower() not in TARGET_EXTENSIONS:
-                continue
-            checked += 1
-            head_lines = path.read_text(encoding="utf-8").splitlines()[:HEADER_LINE_WINDOW]
-            if not any(SPDX_TOKEN in line for line in head_lines):
-                missing.append(path.relative_to(root).as_posix())
+            if path.suffix.lower() in TARGET_EXTENSIONS or path.name in TARGET_FILENAMES:
+                targets.append(path)
+
+    for path in sorted(set(targets)):
+        checked += 1
+        head_lines = path.read_text(encoding="utf-8").splitlines()[:HEADER_LINE_WINDOW]
+        if not any(SPDX_TOKEN in line for line in head_lines):
+            missing.append(path.relative_to(root).as_posix())
 
     return checked, missing
 

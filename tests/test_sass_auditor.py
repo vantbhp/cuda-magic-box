@@ -370,6 +370,34 @@ def test_sass01_arch_mismatch_and_sass03_reg_limit() -> None:
     assert defer_rep.kernels[0].opcodes.bar_sync_ops == 1
 
 
+def test_wrong_arch_ptxas_log_not_silently_accepted_and_cuobjdump_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from cuda_box.verifier import sass_auditor
+
+    # Auditing sm_103a SASS with a ptxas log compiled for sm_90a MUST NOT silently fall back!
+    wrong_arch_ptxas = _CLEAN_ENGRAM_PTXAS.replace("sm_100a", "sm_90a")
+    sm103_sass = _CLEAN_ENGRAM_SASS.replace("sm_100a", "sm_103a")
+    rep = audit_sass_and_resources(
+        cubin_path="engram_sm_103a.cubin",
+        sm_arch=SmArch.SM_103A,
+        sass_text=sm103_sass,
+        ptxas_log_text=wrong_arch_ptxas,
+    )
+    assert rep.resource_source == "none"
+    assert rep.passed is False
+    assert "engram_hbm_gather:SASS-03" in rep.failed_rules
+
+    def _raise_timeout(*_args: object, **_kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd=["cuobjdump"], timeout=60)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(RuntimeError, match="timed out"):
+        sass_auditor._run_cuobjdump(["-sass", "fake.cubin"], timeout=60)
+
+
 def test_cli_pass_and_fail_with_json_export(tmp_path: Path) -> None:
     sass_file = tmp_path / "engram.sass"
     ptxas_file = tmp_path / "engram.ptxas.log"

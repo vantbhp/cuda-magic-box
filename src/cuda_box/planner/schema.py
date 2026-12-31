@@ -14,6 +14,34 @@ BYTES_PER_GB_DEC: int = 10**9
 DEC_GB_TO_GIB: float = float(BYTES_PER_GB_DEC) / float(BYTES_PER_GIB)
 
 _VM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_ABS_POSIX_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+/?$")
+
+
+def _validate_clean_abs_posix_path(value: str, field_name: str) -> str:
+    """Reject relative paths, traversal ('..'), Docker bind-mount ':', whitespace, quotes, and control chars."""
+    if not value or not value.startswith("/"):
+        raise ValueError(
+            f"{field_name} must be a clean absolute POSIX path (got {value!r})."
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value):
+        raise ValueError(
+            f"{field_name} cannot contain whitespace or control characters (got {value!r})."
+        )
+    if ":" in value or "'" in value or '"' in value:
+        raise ValueError(
+            f"{field_name} cannot contain ':', quotes, or volume-mount option separators (got {value!r})."
+        )
+    if not _SAFE_ABS_POSIX_PATH_RE.fullmatch(value):
+        raise ValueError(
+            f"{field_name} must be a clean non-root absolute POSIX path matching "
+            f"{_SAFE_ABS_POSIX_PATH_RE.pattern!r} (got {value!r})."
+        )
+    parts = [segment for segment in value.split("/") if segment]
+    if any(segment in (".", "..") for segment in parts):
+        raise ValueError(
+            f"{field_name} cannot contain '.' or '..' traversal segments (got {value!r})."
+        )
+    return value
 
 
 class StrictModel(BaseModel):
@@ -205,7 +233,7 @@ class AiVmSpec(StrictModel):
     sla_tier: Literal["realtime", "standard", "batch"] = "standard"
     partition_mode: PartitionMode = PartitionMode.EXCLUSIVE
     gpu_indices: tuple[int, ...] = Field(min_length=1, max_length=8)
-    numa_node: int = Field(default=0, ge=0, le=1)
+    numa_node: int = Field(default=0, ge=0, le=7)
     mig_profile: str | None = None
     mig_slice_id: str | None = None
     mig_placement_start: int | None = Field(default=None, ge=0, le=6)
@@ -253,6 +281,17 @@ class AiVmSpec(StrictModel):
                 raise ValueError(
                     f"VM {self.vm_id}: tp_size ({self.tp_size}) exceeds assigned GPUs "
                     f"({len(self.gpu_indices)})."
+                )
+            if self.ep_size > len(self.gpu_indices):
+                raise ValueError(
+                    f"VM {self.vm_id}: ep_size ({self.ep_size}) exceeds assigned GPUs "
+                    f"({len(self.gpu_indices)})."
+                )
+            if not self.enable_dp_attention and self.tp_size < len(self.gpu_indices):
+                raise ValueError(
+                    f"VM {self.vm_id}: tp_size ({self.tp_size}) is less than assigned GPUs "
+                    f"({len(self.gpu_indices)}) with enable_dp_attention=False; idle GPUs "
+                    "would over-count HBM capacity."
                 )
         elif self.partition_mode == PartitionMode.MIG:
             if len(self.gpu_indices) != 1 or self.tp_size != 1 or self.ep_size != 1:
@@ -312,6 +351,9 @@ class HypervisorStackConfig(StrictModel):
 
     @model_validator(mode="after")
     def validate_cluster_invariants(self) -> HypervisorStackConfig:
+        _validate_clean_abs_posix_path(self.jit_cache_root, "jit_cache_root")
+        _validate_clean_abs_posix_path(self.mps_pipe_root, "mps_pipe_root")
+
         seen_vm_ids: set[str] = set()
         seen_ports: set[int] = set()
         gpu_tenancy_class: dict[int, Literal["EXCLUSIVE", "MPS", "MIG_HOST"]] = {}
