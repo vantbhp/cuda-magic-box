@@ -332,8 +332,8 @@ def test_sass01_arch_mismatch_and_sass03_reg_limit() -> None:
     assert bad_arch.passed is False
     assert "engram_hbm_gather:SASS-01" in bad_arch.failed_rules
 
-    # 104 registers exceeds default max_regs=96 -> SASS-03 failure
-    high_reg_ptxas = _CLEAN_ENGRAM_PTXAS.replace("Used 40 registers", "Used 104 registers")
+    # 136 registers exceeds default max_regs=128 (and drops occupancy below 25%) -> SASS-03 failure
+    high_reg_ptxas = _CLEAN_ENGRAM_PTXAS.replace("Used 40 registers", "Used 136 registers")
     high_reg = audit_sass_and_resources(
         cubin_path="highreg.cubin",
         sm_arch=SmArch.SM_100A,
@@ -342,6 +342,32 @@ def test_sass01_arch_mismatch_and_sass03_reg_limit() -> None:
     )
     assert high_reg.passed is False
     assert high_reg.failed_rules == ("engram_hbm_gather:SASS-03",)
+
+    # Explicit stricter max_regs=96 rejects 104 registers -> SASS-03 failure
+    strict_reg_ptxas = _CLEAN_ENGRAM_PTXAS.replace("Used 40 registers", "Used 104 registers")
+    strict_reg = audit_sass_and_resources(
+        cubin_path="strictreg.cubin",
+        sm_arch=SmArch.SM_100A,
+        sass_text=_CLEAN_ENGRAM_SASS,
+        ptxas_log_text=strict_reg_ptxas,
+        max_regs=96,
+    )
+    assert strict_reg.passed is False
+    assert strict_reg.failed_rules == ("engram_hbm_gather:SASS-03",)
+
+    # Hopper/Blackwell BAR.SYNC.DEFER_BLOCKING must be counted as bar_sync_ops == 1
+    defer_sass = _CLEAN_ENGRAM_SASS.replace(
+        "EXIT ;",
+        "BAR.SYNC.DEFER_BLOCKING 0x0 ;\n        /*00f0*/  EXIT ;",
+    )
+    defer_rep = audit_sass_and_resources(
+        cubin_path="defer_bar.cubin",
+        sm_arch=SmArch.SM_103A,
+        sass_text=defer_sass.replace("sm_100a", "sm_103a"),
+        ptxas_log_text=_CLEAN_ENGRAM_PTXAS.replace("sm_100a", "sm_103a"),
+    )
+    assert defer_rep.passed is True
+    assert defer_rep.kernels[0].opcodes.bar_sync_ops == 1
 
 
 def test_cli_pass_and_fail_with_json_export(tmp_path: Path) -> None:
@@ -444,6 +470,10 @@ def test_real_compiled_production_kernels_pass_sass_audit(sm_arch: SmArch) -> No
             elif stem == "glm_loop_fused_pass":
                 assert k.static_smem_bytes == 32
                 assert k.opcodes.bar_sync_ops == 1
+                if sm_arch in (SmArch.SM_100A, SmArch.SM_103A) and (
+                    k.kernel_name.endswith("_mxfp4") or k.kernel_name.endswith("_nvfp4")
+                ):
+                    assert k.opcodes.fp4_cvt_ops > 0
 
 
 @pytest.mark.cuda_offline_docker

@@ -25,7 +25,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void negative_spill_trap(
 
     float acc = v.x + v.y + v.z + v.w;
 
-#pragma nounroll
+#pragma unroll 1
     for (uint32_t i = 0u; i < 128u; ++i) {
         const uint32_t slot = (base_idx + i * 7u) & 127u;
         acc = acc * 0.9990234375f + static_cast<float>(slot) * 0.00390625f + v.x;
@@ -66,7 +66,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void negative_spill_trap(
 #undef CMB_TRAP_LOAD4
 
     // Overwrite scratch[] via runtime-indexed loop so r_* cannot be rematerialized.
-#pragma nounroll
+#pragma unroll 1
     for (uint32_t i = 0u; i < 128u; ++i) {
         const uint32_t slot = (base_idx + i * 11u) & 127u;
         acc += scratch[(slot + 13u) & 127u] * 0.5f;

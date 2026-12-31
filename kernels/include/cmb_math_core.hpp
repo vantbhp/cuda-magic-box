@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <math.h>
 
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
@@ -73,24 +74,16 @@ CMB_HD float cmb_fmaf(float a, float b, float c) noexcept {
 #if defined(__CUDA_ARCH__)
     return __fmaf_rn(a, b, c);
 #else
-    return std::fmaf(a, b, c);
+    return ::fmaf(a, b, c);
 #endif
 }
 
 CMB_HD float cmb_expf(float x) noexcept {
-#if defined(__CUDA_ARCH__)
     return ::expf(x);
-#else
-    return std::expf(x);
-#endif
 }
 
 CMB_HD float cmb_sqrtf(float x) noexcept {
-#if defined(__CUDA_ARCH__)
     return ::sqrtf(x);
-#else
-    return std::sqrtf(x);
-#endif
 }
 
 // ---------------------------------------------------------------------------

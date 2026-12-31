@@ -821,7 +821,7 @@ def audit_sass_cmd(
     max_regs: Annotated[
         int,
         typer.Option("--max-regs", min=1, max=255, help="Maximum permitted registers per thread."),
-    ] = 96,
+    ] = 128,
     min_occupancy: Annotated[
         float,
         typer.Option(

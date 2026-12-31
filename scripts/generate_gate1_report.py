@@ -26,7 +26,13 @@ NEGATIVE_ARCHS: tuple[str, ...] = ("sm_90a", "sm_100a", "sm_103a")
 def _load_json_file(path: Path) -> Any:
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw_text = path.read_text(encoding="utf-8").strip()
+    if not raw_text:
+        return None
+    try:
+        return json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
 
 
 def _load_stage_results(reports_dir: Path) -> list[dict[str, Any]]:

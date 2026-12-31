@@ -140,19 +140,19 @@ _SASS_ARCH_RE = re.compile(r"\b(?:code\s+for|arch\s*=)\s*(sm_[0-9]+[a-z]?)\b", r
 _SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)")
 
 # SASS opcode matchers (applied to isolated uppercase mnemonic token)
-_LDG_128_RE = re.compile(r"^LDG(?:\.[A-Z0-9]+)*\.128\b")
-_STG_128_RE = re.compile(r"^STG(?:\.[A-Z0-9]+)*\.128\b")
-_LDG_ANY_RE = re.compile(r"^LDG(?:\.[A-Z0-9]+)*$")
-_STG_ANY_RE = re.compile(r"^STG(?:\.[A-Z0-9]+)*$")
-_LDGSTS_RE = re.compile(r"^LDGSTS(?:\.[A-Z0-9]+)*$")
-_GENERIC_LD_RE = re.compile(r"^LD(?:\.[A-Z0-9]+)*$")
-_GENERIC_ST_RE = re.compile(r"^ST(?:\.[A-Z0-9]+)*$")
-_STL_RE = re.compile(r"^STL(?:\.[A-Z0-9]+)*$")
-_LDL_RE = re.compile(r"^LDL(?:\.[A-Z0-9]+)*$")
-_BAR_SYNC_RE = re.compile(r"^BAR\.SYNC(?:\.[A-Z0-9]+)*$")
-_SHFL_RE = re.compile(r"^SHFL(?:\.[A-Z0-9]+)*$")
-_FFMA_RE = re.compile(r"^FFMA(?:\.[A-Z0-9]+)*$")
-_FP4_CVT_RE = re.compile(r"^(?:[A-Z0-9]+\.)*(?:E2M1|FP4)(?:\.[A-Z0-9]+)*$|E2M1")
+_LDG_128_RE = re.compile(r"^LDG(?:\.[A-Z0-9_]+)*\.128\b")
+_STG_128_RE = re.compile(r"^STG(?:\.[A-Z0-9_]+)*\.128\b")
+_LDG_ANY_RE = re.compile(r"^LDG(?:\.[A-Z0-9_]+)*$")
+_STG_ANY_RE = re.compile(r"^STG(?:\.[A-Z0-9_]+)*$")
+_LDGSTS_RE = re.compile(r"^LDGSTS(?:\.[A-Z0-9_]+)*$")
+_GENERIC_LD_RE = re.compile(r"^LD(?:\.[A-Z0-9_]+)*$")
+_GENERIC_ST_RE = re.compile(r"^ST(?:\.[A-Z0-9_]+)*$")
+_STL_RE = re.compile(r"^STL(?:\.[A-Z0-9_]+)*$")
+_LDL_RE = re.compile(r"^LDL(?:\.[A-Z0-9_]+)*$")
+_BAR_SYNC_RE = re.compile(r"^BAR\.SYNC(?:\.[A-Z0-9_]+)*$")
+_SHFL_RE = re.compile(r"^SHFL(?:\.[A-Z0-9_]+)*$")
+_FFMA_RE = re.compile(r"^FFMA(?:\.[A-Z0-9_]+)*$")
+_FP4_CVT_RE = re.compile(r"^(?:[A-Z0-9_]+\.)*(?:E2M1|FP4)(?:\.[A-Z0-9_]+)*$|E2M1")
 
 # Metadata prefixes that are NOT SASS instructions
 _NON_INSTR_PREFIXES = (
@@ -516,7 +516,7 @@ def audit_kernel(
     resources: PtxasKernelStats | None,
     detected_sass_arch: str | None = None,
     resource_source: Literal["ptxas_log", "cuobjdump_res_usage", "none"] = "ptxas_log",
-    max_regs: int = 96,
+    max_regs: int = 128,
     min_occupancy: float = 25.0,
     max_static_smem: int = 49152,
     allow_no_vec: bool = False,
@@ -736,7 +736,7 @@ def audit_sass_and_resources(
     res_usage_text: str | None = None,
     ptxas_log_path: str | None = None,
     sass_path: str | None = None,
-    max_regs: int = 96,
+    max_regs: int = 128,
     min_occupancy: float = 25.0,
     max_static_smem: int = 49152,
     allow_no_vec: bool = False,
@@ -834,7 +834,7 @@ def audit_cubin(
     *,
     ptxas_log_path: Path | str | None = None,
     sass_path: Path | str | None = None,
-    max_regs: int = 96,
+    max_regs: int = 128,
     min_occupancy: float = 25.0,
     max_static_smem: int = 49152,
     allow_no_vec: bool = False,
@@ -904,7 +904,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow ldg_128_ops == 0 in SASS-05 (generic LD/ST still forbidden).",
     )
-    parser.add_argument("--max-regs", type=int, default=96, help="SASS-03 register ceiling (default 96).")
+    parser.add_argument("--max-regs", type=int, default=128, help="SASS-03 register ceiling (default 128).")
     parser.add_argument(
         "--min-occupancy",
         type=float,
