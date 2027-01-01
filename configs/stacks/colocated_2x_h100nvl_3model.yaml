@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: Apache-2.0
+# Bridged 2x NVIDIA H100 NVL (188GB combined, 93.58 GiB usable per GPU, 600 GB/s NVLink bridge [0, 1])
+# co-locating 3 inference models on 1 node via STATIC_COLOCATED mode:
+#   - Stage 0 (TP=2): nemochonk-95b (vLLM on GPUs [0, 1], reaches /health HTTP 200 first)
+#   - Stage 1 (TP=1): qwen4-35b (SGLang GPU 0, PLE pinned offload) + muse-glimmer-30b (SGLang GPU 1)
+stack_name: colocated-2x-h100nvl-3model
+sku: H100_NVL
+node_gpu_count: 2
+isolation_mode: hard
+jit_cache_root: /var/cache/cuda_box
+vms:
+  - vm_id: nemochonk_95b
+    name: Nemochonk 95B Flagship (vLLM TP=2 on H100 NVL Bridge Pair [0,1])
+    engine: vllm
+    sla_tier: realtime
+    partition_mode: static_colocated
+    gpu_indices: [0, 1]
+    numa_node: 0
+    http_port: 30001
+    master_port: 29501
+    tp_size: 2
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    mem_fraction_static: 0.56
+    allow_local_media_files: false
+    min_kv_headroom_gib: 8.0
+    workload:
+      model_id: nemochonk-95b
+      hf_repo: flamo-ai/Nemochonk-95B-NVFP4
+      checkpoint_provenance: official
+      backbone_params_b: 95.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 131072
+      target_context_tokens: 65536
+      hidden_size: 8192
+      num_attention_heads: 64
+
+  - vm_id: qwen4_35b
+    name: Qwen4 35B-A3B NVFP4 (SGLang TP=1 GPU 0, PLE Pinned Offload)
+    engine: sglang
+    sla_tier: standard
+    partition_mode: static_colocated
+    gpu_indices: [0]
+    numa_node: 0
+    http_port: 30002
+    master_port: 29502
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    mem_fraction_static: 0.34
+    ple_offload_backend: pinned
+    reasoning_parser: qwen3
+    enable_cache_report: true
+    allow_local_media_files: false
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: qwen4-35b
+      hf_repo: Qwen/Qwen4-35B-A3B-NVFP4
+      checkpoint_provenance: official
+      backbone_params_b: 35.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 65536
+      target_context_tokens: 65536
+      hidden_size: 4096
+      num_attention_heads: 32
+      num_experts: 128
+      top_k: 8
+
+  - vm_id: muse_glimmer_30b
+    name: Muse-Glimmer-1.5 30B NVFP4 (SGLang TP=1 GPU 1)
+    engine: sglang
+    sla_tier: standard
+    partition_mode: static_colocated
+    gpu_indices: [1]
+    numa_node: 0
+    http_port: 30003
+    master_port: 29503
+    tp_size: 1
+    ep_size: 1
+    page_size: 16
+    cuda_graph_max_bs: 64
+    mem_fraction_static: 0.34
+    enable_cache_report: true
+    allow_local_media_files: false
+    min_kv_headroom_gib: 4.0
+    workload:
+      model_id: muse-glimmer-30b
+      hf_repo: flamo-ai/Muse-Glimmer-1.5-30B-NVFP4
+      checkpoint_provenance: official
+      backbone_params_b: 30.0
+      weight_dtype: nvfp4
+      kv_bytes_per_token: 65536
+      target_context_tokens: 65536
+      hidden_size: 4096
+      num_attention_heads: 32
+      num_experts: 128
+      top_k: 8

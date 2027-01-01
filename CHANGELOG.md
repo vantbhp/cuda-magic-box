@@ -4,6 +4,21 @@ All notable changes to **cuda-magic-box** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) with verification gate suffixes (`-gate1`, `-gate2`).
 
+## [0.1.2-gate2] - 2027-01-01
+
+### Added
+- **Static Co-Location Virtualization (`PartitionMode.STATIC_COLOCATED`, G7):** Allow multi-GPU (`TP > 1`) and single-GPU (`TP = 1`) VMs to share physical GPUs cleanly on a single node while forbidding mixed tenancy with `EXCLUSIVE`, `MIG`, or `MPS` on the same GPU, enforcing per-GPU cumulative HBM limits (`<= 0.94 * usable_hbm_gib` cap, fail-closed `STATIC_COLOCATED_HBM_OVERCOMMIT` above `usable_hbm_gib`), and supporting optional asymmetric `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` caps.
+- **vLLM Engine & Multi-Engine Mesh Export (`G5`, `G7`):** Added `engine: "sglang" | "vllm"` on `AiVmSpec`, emitting `--enable-prefix-caching`, `--served-model-name`, `--host 127.0.0.1`, `--tensor-parallel-size`, `--gpu-memory-utilization`, `--max-model-len` for vLLM, mapping `PartitionMode.STATIC_COLOCATED` to `nvidia_static_colocated` and `vllm` to `vllm_prometheus` in `mesh_export.py`, and adding `--fail-fast-on-saturated` to `cuda-box export-mesh`.
+- **Verified 3-Model `2x H100 NVL` Reference Preset:** Added [`configs/stacks/colocated_2x_h100nvl_3model.yaml`](configs/stacks/colocated_2x_h100nvl_3model.yaml) co-locating `nemochonk-95b` (`vllm TP=2`), `qwen4-35b` (`sglang TP=1`, PLE pinned offload, `reasoning_parser: qwen3`), and `muse-glimmer-30b` (`sglang TP=1`) on one `2x H100 NVL` node.
+- **Deterministic Staged Boot Order & Free-VRAM Scaling (G6):** Assigned `boot_order`, `startup_stage`, and `depends_on_vms` so all `TP > 1` VMs reach `/health` HTTP 200 before `TP = 1` co-tenants on shared GPUs launch (enforced in `00_setup_hypervisor.sh`, `launch_<vm_id>.sh`, and `docker-compose.yml` `depends_on: condition: service_healthy`), and scaled SGLang `--mem-fraction-static` relative to post-stage-0 free VRAM (`free_hbm_gib`) while keeping vLLM `--gpu-memory-utilization` relative to total GPU HBM.
+- **SGLang `>= 1.0 / dev-cu13` CLI Support (G5):** Added `enable_cache_report: true` (`--enable-cache-report`), `ple_offload_backend` (`--ple-offload-embedding --ple-offload-backend`), validated `reasoning_parser` (`--reasoning-parser`), validated `extra_args` (rejecting shell metacharacters and safety/bind flag overrides), and automatic fallback from `--cuda-graph-max-bs-decode` to legacy `--cuda-graph-max-bs` in host launch scripts.
+- **Open-Source Security Policy & Safe-by-Default Hygiene (G8):** Added [`SECURITY.md`](SECURITY.md) documenting the trust boundary, safe-by-default protections, and vulnerability disclosure process; added `allow_local_media_files: false` (default) emitting `SGLANG_ALLOW_LOCAL_MEDIA_FILES=0` and omitting vLLM `--allowed-local-media-path`.
+
+### Changed
+- **Hopper `sm_90a` ModelOpt NVFP4 Resolution (G5):** Stopped forcing `--quantization moe_wna16` or `--quantization awq_marlin` for Hopper `NVFP4`/`MXFP4` workloads so SGLang auto-selects ModelOpt NVFP4 Marlin from checkpoint `config.json` (keeping `awq_marlin` strictly for explicit `AWQ_INT4`).
+- **Loopback-Only Bind Host Default (G8):** Switched `_build_launch_command` default `--host` from `0.0.0.0` to `127.0.0.1` across both SGLang and vLLM launchers.
+- **Updated Default CUDA 13 Images (`src/cuda_box/hardware/profiles.py`, G7):** Updated default SGLang images across Hopper and Blackwell SKUs from `v0.4.9.post2-cu126`/`v0.4.9.post2-cu129-blackwell` to `lmsysorg/sglang:dev-cu13`, and added `default_vllm_image`.
+
 ## [0.1.1-gate1] - 2026-12-31
 
 ### Added

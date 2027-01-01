@@ -36,7 +36,7 @@ from cuda_box.verifier.sass_auditor import CubinAuditReport, audit_cubin
 app = typer.Typer(
     name="cuda-box",
     help=(
-        "VMware for AI Inference — Mixed-Quantization GPU Hypervisor Planner (MIG/MPS/MPS-on-MIG/NVSwitch), "
+        "VMware for AI Inference: Mixed-Quantization GPU Hypervisor Planner (MIG/MPS/MPS-on-MIG/Static Co-Location/NVSwitch), "
         "Fallback Guard, Hardware Doctor & Offline Gate-1 SASS Auditor for NVIDIA Hopper & Blackwell "
         "(sm_90a / sm_100a / sm_103a)."
     ),
@@ -426,6 +426,13 @@ def export_mesh_cmd(
             help="Emit a reusable magic-box-node/v1 node fragment instead of standalone MeshConfig.",
         ),
     ] = False,
+    fail_fast_on_saturated: Annotated[
+        bool,
+        typer.Option(
+            "--fail-fast-on-saturated/--no-fail-fast-on-saturated",
+            help="Set routing.normalization.fail_fast_on_all_saturated=true in standalone MeshConfig export.",
+        ),
+    ] = False,
 ) -> None:
     """Export a validated stack plan as a magic-box-mesh/v1 MeshConfig or magic-box-node/v1 fragment."""
     try:
@@ -446,6 +453,7 @@ def export_mesh_cmd(
             tailscale_ip=tailscale_ip,
             cost_tier=cost_tier,
             fragment=fragment,
+            fail_fast_on_saturated=fail_fast_on_saturated,
         )
     except typer.Exit:
         raise

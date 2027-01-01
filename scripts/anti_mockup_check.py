@@ -59,6 +59,7 @@ SCAN_DIRS: tuple[str, ...] = (
 SCAN_FILES: tuple[str, ...] = (
     "README.md",
     "CHANGELOG.md",
+    "SECURITY.md",
     "pyproject.toml",
     ".gitleaks.toml",
 )

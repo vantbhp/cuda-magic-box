@@ -86,7 +86,7 @@ _NEGATIVE_RULES: tuple[_NegativeRule, ...] = (
             re.IGNORECASE,
         ),
         remediation=(
-            "Unset SGLANG_DISABLE_CUDA_GRAPH, lower --cuda-graph-max-bs (<=32 on <=24 GiB 1g MIG), "
+            "Unset SGLANG_DISABLE_CUDA_GRAPH, lower --cuda-graph-max-bs-decode (<=32 on <=24 GiB 1g MIG), "
             "and verify sufficient HBM headroom for CUDA Graph capture pools."
         ),
     ),
@@ -216,7 +216,7 @@ _ARGV_OR_CONFIG_ECHO_RE: re.Pattern[str] = re.compile(
     r"|\bNamespace\s*\("
     r"|\b(?:argv|cmdline|command\s+line)\s*[:=]"
     r"|--(?:attention-backend|fp8-gemm-backend|fp4-gemm-backend|moe-runner-backend"
-    r"|cuda-graph-max-bs|quantization)\b)",
+    r"|cuda-graph-max-bs(?:-decode)?|quantization)\b)",
     re.IGNORECASE,
 )
 

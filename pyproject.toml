@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cuda-magic-box"
-version = "0.1.1"
+version = "0.1.2"
 description = "VMware for AI Inference: Mixed-Quantization GPU Hypervisor, Surgical SGLang/FlashInfer/DeepGEMM Patch Kit & Offline Gate-1 CUDA Verifier for NVIDIA Hopper & Blackwell (sm_90a / sm_100a / sm_103a)"
 readme = "README.md"
 license = { file = "LICENSE" }

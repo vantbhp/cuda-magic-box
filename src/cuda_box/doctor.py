@@ -456,8 +456,14 @@ def _check_doc01_driver(
     requires_cu129 = (
         stack_config is not None
         and stack_config.cuda_image is not None
-        and "cu129" in stack_config.cuda_image.lower()
-    ) or ("cu129" in profile.default_sglang_image.lower())
+        and (
+            "cu129" in stack_config.cuda_image.lower()
+            or "cu13" in stack_config.cuda_image.lower()
+        )
+    ) or (
+        "cu129" in profile.default_sglang_image.lower()
+        or "cu13" in profile.default_sglang_image.lower()
+    )
 
     if _compare_driver_versions(actual_ver, cu129_floor) < 0:
         status: CheckStatus = "FAIL" if requires_cu129 else "WARN"
@@ -955,6 +961,22 @@ def _check_doc05_mps(
                     f"exceeds domain HBM ({domain_hbm:.2f} GiB)."
                 )
 
+        colocated_sm_by_gpu: dict[int, list[AiVmSpec]] = {}
+        for vm in stack_config.vms:
+            if (
+                vm.partition_mode == PartitionMode.STATIC_COLOCATED
+                and vm.mps_active_thread_pct is not None
+            ):
+                for gpu_idx in vm.gpu_indices:
+                    colocated_sm_by_gpu.setdefault(gpu_idx, []).append(vm)
+        for gpu_idx, capped_vms in sorted(colocated_sm_by_gpu.items()):
+            total_pct = sum(v.mps_active_thread_pct or 0.0 for v in capped_vms)
+            if not stack_config.allow_mps_sm_oversubscription and total_pct > 100.0 + 1e-6:
+                fails.append(
+                    f"GPU {gpu_idx} (STATIC_COLOCATED): total mps_active_thread_pct "
+                    f"({total_pct:.1f}%) exceeds 100% with allow_mps_sm_oversubscription=False."
+                )
+
     if fails:
         return DoctorCheck(
             check_id="DOC-05",
@@ -1009,7 +1031,8 @@ def _check_doc06_debug_killers(
     if _is_truthy(env_map.get("NCCL_P2P_DISABLE")):
         has_multi_gpu_exclusive = (
             any(
-                vm.partition_mode == PartitionMode.EXCLUSIVE and len(vm.gpu_indices) > 1
+                vm.partition_mode in (PartitionMode.EXCLUSIVE, PartitionMode.STATIC_COLOCATED)
+                and len(vm.gpu_indices) > 1
                 for vm in stack_config.vms
             )
             if stack_config is not None

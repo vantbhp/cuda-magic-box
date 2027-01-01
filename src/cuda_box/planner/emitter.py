@@ -234,8 +234,14 @@ def _write_executable(path: Path, content: str) -> None:
     )
 
 
+def _vm_http_port(vm_res: VmPlanResult) -> str:
+    """Extract the bound HTTP port string from a VM's launch command."""
+    port_idx = vm_res.launch_command.index("--port")
+    return vm_res.launch_command[port_idx + 1]
+
+
 def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult) -> str:
-    """Render 00_setup_hypervisor.sh with MIG quiesce/reset guards, exact UUID mapping & MPS checks."""
+    """Render 00_setup_hypervisor.sh with MIG quiesce/reset guards, exact UUID mapping, MPS & staged boot."""
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# SPDX-License-Identifier: Apache-2.0",
@@ -246,6 +252,8 @@ def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult)
         'ENV_FILE="${CUDA_BOX_ENV_FILE:-$SCRIPT_DIR/.env.cuda_box}"',
         'CUDA_BOX_SKIP_MIG_APPLY="${CUDA_BOX_SKIP_MIG_APPLY:-0}"',
         'CUDA_BOX_FORCE_MIG_RESET="${CUDA_BOX_FORCE_MIG_RESET:-0}"',
+        'CUDA_BOX_START_VMS="${CUDA_BOX_START_VMS:-0}"',
+        'CUDA_BOX_HEALTH_TIMEOUT_SEC="${CUDA_BOX_HEALTH_TIMEOUT_SEC:-600}"',
         ': > "$ENV_FILE"',
         "",
         *_MIG_BASH_HELPERS,
@@ -408,6 +416,68 @@ def _render_setup_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResult)
         lines.append("")
 
     lines.append('echo "[cuda-box] Hypervisor host setup complete. MIG UUID & NUMA map written to $ENV_FILE"')
+
+    has_staged_boot = any(
+        vm_res.startup_stage > 0 or bool(vm_res.depends_on_vms) for vm_res in plan.vms
+    )
+    if has_staged_boot:
+        stages: dict[int, list[VmPlanResult]] = {}
+        for vm_res in sorted(plan.vms, key=lambda v: (v.startup_stage, v.boot_order)):
+            stages.setdefault(vm_res.startup_stage, []).append(vm_res)
+
+        lines.extend(
+            [
+                "",
+                "wait_for_vm_health() {",
+                '  local vm_id="$1"',
+                '  local health_url="$2"',
+                '  local timeout_sec="${CUDA_BOX_HEALTH_TIMEOUT_SEC:-600}"',
+                "  local elapsed=0",
+                '  echo "[cuda-box] Waiting for ${vm_id} (${health_url}) to return HTTP 200..."',
+                '  while ! curl -sf "$health_url" >/dev/null 2>&1; do',
+                "    if (( elapsed >= timeout_sec )); then",
+                '      echo "[cuda-box] ERROR: Timed out waiting for ${vm_id} on ${health_url} after ${timeout_sec}s." >&2',
+                "      return 1",
+                "    fi",
+                "    sleep 2",
+                "    elapsed=$(( elapsed + 2 ))",
+                "  done",
+                '  echo "[cuda-box] ${vm_id} is healthy (HTTP 200)."',
+                "}",
+                "",
+                "start_ordered_stack() {",
+            ]
+        )
+        for stage_idx in sorted(stages):
+            stage_vms = stages[stage_idx]
+            stage_desc = (
+                "TP > 1 multi-GPU primary VMs (must reach /health HTTP 200 before TP = 1 co-tenants)"
+                if stage_idx == 0
+                else f"dependent co-tenant stage {stage_idx}"
+            )
+            lines.append(f"  # Startup stage {stage_idx}: {stage_desc}")
+            lines.append(
+                f'  echo "[cuda-box] Starting stage {stage_idx} VM(s): '
+                f'{", ".join(v.vm_id for v in stage_vms)}..."'
+            )
+            for vm_res in stage_vms:
+                lines.append(f'  "$SCRIPT_DIR/launch_{vm_res.vm_id}.sh" &')
+            for vm_res in stage_vms:
+                http_port = _vm_http_port(vm_res)
+                lines.append(
+                    f'  wait_for_vm_health {shlex.quote(vm_res.vm_id)} '
+                    f'{shlex.quote(f"http://127.0.0.1:{http_port}/health")}'
+                )
+        lines.extend(
+            [
+                "}",
+                "",
+                'if [[ "${CUDA_BOX_START_VMS}" == "1" || "${1:-}" == "--start-vms" ]]; then',
+                "  start_ordered_stack",
+                "fi",
+            ]
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -476,10 +546,10 @@ def _render_teardown_hypervisor_sh(config: HypervisorStackConfig, plan: PlanResu
 
 
 def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> str:
-    """Render hardened Compose v2 docker-compose.yml with loopback bind, healthcheck & NUMA cpuset."""
+    """Render hardened Compose v2 docker-compose.yml with loopback bind, healthcheck, depends_on & NUMA cpuset."""
     services: dict[str, dict[str, Any]] = {}
 
-    for vm_res in plan.vms:
+    for vm_res in sorted(plan.vms, key=lambda v: v.boot_order):
         is_mig = vm_res.partition_mode in (PartitionMode.MIG, PartitionMode.MPS_ON_MIG)
         is_mps = vm_res.partition_mode in (PartitionMode.MPS, PartitionMode.MPS_ON_MIG)
         gpu_count = len(vm_res.gpu_indices)
@@ -495,12 +565,13 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
 
         # Inside the container, NVIDIA Container Toolkit remaps exposed GPUs to 0..N-1.
         container_cuda_visible = ",".join(str(i) for i in range(gpu_count))
+        api_key_env = "VLLM_API_KEY" if vm_res.engine == "vllm" else "SGLANG_API_KEY"
 
         env_map: dict[str, str] = {
             "NVIDIA_VISIBLE_DEVICES": nvidia_visible,
             "NVIDIA_DRIVER_CAPABILITIES": "compute,utility",
             "CUDA_VISIBLE_DEVICES": container_cuda_visible,
-            "SGLANG_API_KEY": "${SGLANG_API_KEY:-}",
+            api_key_env: f"${{{api_key_env}:-}}",
         }
         for key, value in vm_res.env_vars.items():
             if key == "CUDA_VISIBLE_DEVICES":
@@ -513,25 +584,29 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
             mps_pipe_dir = vm_res.env_vars["CUDA_MPS_PIPE_DIRECTORY"]
             volumes.append(f"{mps_pipe_dir}:{mps_pipe_dir}")
 
-        port_idx = vm_res.launch_command.index("--port")
-        http_port = vm_res.launch_command[port_idx + 1]
+        http_port = _vm_http_port(vm_res)
         use_host_ipc = is_mps or (
-            vm_res.partition_mode == PartitionMode.EXCLUSIVE and gpu_count > 1
+            vm_res.partition_mode in (PartitionMode.EXCLUSIVE, PartitionMode.STATIC_COLOCATED)
+            and gpu_count > 1
         )
 
-        # Wrapper injects optional --api-key when SGLANG_API_KEY is non-empty without passing empty key.
+        # Wrapper injects optional --api-key when API key env var is non-empty without passing empty key.
         compose_cmd: list[str] = [
             "bash",
             "-euo",
             "pipefail",
             "-c",
-            'if [[ -n "${SGLANG_API_KEY:-}" ]]; then exec "$@" --api-key "$SGLANG_API_KEY"; else exec "$@"; fi',
+            (
+                f'if [[ -n "${{{api_key_env}:-}}" ]]; then '
+                f'exec "$@" --api-key "${{{api_key_env}}}"; '
+                'else exec "$@"; fi'
+            ),
             "--",
             *vm_res.launch_command,
         ]
 
         service_def: dict[str, Any] = {
-            "image": plan.cuda_image,
+            "image": vm_res.container_image or plan.cuda_image,
             "container_name": f"cuda-box-{vm_res.vm_id}",
             "cpuset": f"${{CUDA_BOX_NUMA{vm_res.numa_node}_CPUS:-0}}",
             "ports": [f"${{CUDA_BOX_BIND_HOST:-127.0.0.1}}:{http_port}:{http_port}"],
@@ -566,6 +641,11 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
             },
             "restart": "unless-stopped",
         }
+        if vm_res.depends_on_vms:
+            service_def["depends_on"] = {
+                dep_id: {"condition": "service_healthy"}
+                for dep_id in vm_res.depends_on_vms
+            }
         if use_host_ipc:
             service_def["ipc"] = "host"
         else:
@@ -583,16 +663,20 @@ def _render_docker_compose(config: HypervisorStackConfig, plan: PlanResult) -> s
     return header + body
 
 
-def _render_launch_script(vm_res: VmPlanResult) -> str:
-    """Render host-executable launch_<vm_id>.sh with .env.cuda_box sourcing, MPS ordinal fix & NUMA pinning."""
+def _render_launch_script(
+    vm_res: VmPlanResult,
+    vm_ports: dict[str, str] | None = None,
+) -> str:
+    """Render host-executable launch_<vm_id>.sh with .env.cuda_box sourcing, dependency wait, MPS ordinal fix & NUMA pinning."""
     is_mig = vm_res.partition_mode == PartitionMode.MIG
     is_mps = vm_res.partition_mode == PartitionMode.MPS
     is_mps_on_mig = vm_res.partition_mode == PartitionMode.MPS_ON_MIG
+    api_key_env = "VLLM_API_KEY" if vm_res.engine == "vllm" else "SGLANG_API_KEY"
 
     lines: list[str] = [
         "#!/usr/bin/env bash",
         "# SPDX-License-Identifier: Apache-2.0",
-        f"# Launch script for AI VM: {vm_res.vm_id} ({vm_res.name})",
+        f"# Launch script for AI VM: {vm_res.vm_id} ({vm_res.name}) [engine={vm_res.engine}, stage={vm_res.startup_stage}]",
         "set -euo pipefail",
         "",
         'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
@@ -605,6 +689,44 @@ def _render_launch_script(vm_res: VmPlanResult) -> str:
         "fi",
         "",
     ]
+
+    if vm_res.depends_on_vms and vm_ports:
+        lines.extend(
+            [
+                "# Enforce deterministic shared-GPU boot order (wait for earlier TP > 1 / co-tenant /health HTTP 200)",
+                'if [[ "${CUDA_BOX_SKIP_DEPENDENCY_WAIT:-0}" != "1" ]]; then',
+                '  _cmb_timeout="${CUDA_BOX_HEALTH_TIMEOUT_SEC:-600}"',
+            ]
+        )
+        for dep_id in vm_res.depends_on_vms:
+            dep_port = vm_ports.get(dep_id)
+            if dep_port is None:
+                continue
+            dep_url = f"http://127.0.0.1:{dep_port}/health"
+            lines.extend(
+                [
+                    "  _cmb_elapsed=0",
+                    f'  echo "[cuda-box] {vm_res.vm_id} waiting for prerequisite {dep_id} ({dep_url})..."',
+                    f"  while ! curl -sf {shlex.quote(dep_url)} >/dev/null 2>&1; do",
+                    '    if (( _cmb_elapsed >= _cmb_timeout )); then',
+                    f'      echo "[cuda-box] ERROR: Timed out waiting for {dep_id} ({dep_url})." >&2',
+                    "      exit 1",
+                    "    fi",
+                    "    sleep 2",
+                    "    _cmb_elapsed=$(( _cmb_elapsed + 2 ))",
+                    "  done",
+                ]
+            )
+        lines.extend(["fi", ""])
+
+    if vm_res.engine == "sglang" and vm_res.env_vars.get("SGLANG_ALLOW_LOCAL_MEDIA_FILES") == "0":
+        lines.append(
+            "# Safe-by-default: local filesystem media reads disabled (SGLANG_ALLOW_LOCAL_MEDIA_FILES=0)"
+        )
+    elif vm_res.engine == "vllm" and "--allowed-local-media-path" not in vm_res.launch_command:
+        lines.append(
+            "# Safe-by-default: local filesystem media access disabled (allow_local_media_files=false)"
+        )
 
     jit_dirs = [
         vm_res.env_vars[k]
@@ -651,12 +773,32 @@ def _render_launch_script(vm_res: VmPlanResult) -> str:
         lines.append(f"export CUDA_VISIBLE_DEVICES={shlex.quote(phys_gpus)}")
 
     cmd_str = " ".join(shlex.quote(tok) for tok in vm_res.launch_command)
+    lines.extend(["", f"set -- {cmd_str}"])
+
+    if vm_res.engine == "sglang" and "--cuda-graph-max-bs-decode" in vm_res.launch_command:
+        lines.extend(
+            [
+                "# Auto-detect SGLang >= 1.0 --cuda-graph-max-bs-decode vs legacy --cuda-graph-max-bs",
+                'if [[ "${CUDA_BOX_SKIP_FLAG_PROBE:-0}" != "1" ]] && command -v python3 >/dev/null 2>&1; then',
+                '  if ! python3 -m sglang.launch_server --help 2>&1 | grep -q -- "--cuda-graph-max-bs-decode"; then',
+                "    _cmb_rewritten=()",
+                '    for _cmb_tok in "$@"; do',
+                '      if [[ "$_cmb_tok" == "--cuda-graph-max-bs-decode" ]]; then',
+                '        _cmb_rewritten+=("--cuda-graph-max-bs")',
+                "      else",
+                '        _cmb_rewritten+=("$_cmb_tok")',
+                "      fi",
+                "    done",
+                '    set -- "${_cmb_rewritten[@]}"',
+                "  fi",
+                "fi",
+            ]
+        )
+
     lines.extend(
         [
-            "",
-            f"set -- {cmd_str}",
-            'if [[ -n "${SGLANG_API_KEY:-}" ]]; then',
-            '  set -- "$@" --api-key "$SGLANG_API_KEY"',
+            f'if [[ -n "${{{api_key_env}:-}}" ]]; then',
+            f'  set -- "$@" --api-key "${{{api_key_env}}}"',
             "fi",
             "",
             "if command -v numactl >/dev/null 2>&1; then",
@@ -722,9 +864,10 @@ def emit_stack_artifacts(
         emitted.append(compose_path)
 
     if fmt in ("scripts", "all"):
+        vm_ports = {vm_res.vm_id: _vm_http_port(vm_res) for vm_res in plan.vms}
         for vm_res in plan.vms:
             script_path = target_dir / f"launch_{vm_res.vm_id}.sh"
-            _write_executable(script_path, _render_launch_script(vm_res))
+            _write_executable(script_path, _render_launch_script(vm_res, vm_ports=vm_ports))
             emitted.append(script_path)
 
     return emitted

@@ -102,7 +102,7 @@ def load_stack_config(path: Path | str) -> HypervisorStackConfig:
 
 
 def resolve_vm_backends(vm: AiVmSpec, profile: HardwareProfile) -> ResolvedBackends:
-    """Resolve concrete SGLang attention, GEMM, and MoE kernels for a VM on a target SM arch."""
+    """Resolve concrete SGLang/vLLM attention, GEMM, and MoE kernels for a VM on a target SM arch."""
     weight_dtype = vm.workload.weight_dtype
     is_mla = vm.workload.is_mla
     is_moe = vm.workload.num_experts is not None
@@ -110,17 +110,24 @@ def resolve_vm_backends(vm: AiVmSpec, profile: HardwareProfile) -> ResolvedBacke
 
     quant_flag: str | None
     is_degraded = False
+    rationale: str | None = None
 
     if weight_dtype in (QuantFormat.NVFP4, QuantFormat.MXFP4):
         if is_hopper:
-            # Hopper sm_90a lacks native tcgen05 FP4 Tensor Cores; fall back to valid upstream
-            # SGLang W4A16 flags ('moe_wna16' + triton MoE runner for MoE, 'awq_marlin' for dense)
-            # instead of invalid '--quantization w4a16 --moe-runner-backend marlin'.
+            # Hopper sm_90a lacks native tcgen05 FP4 Tensor Cores. Do NOT force
+            # --quantization moe_wna16 or awq_marlin, which break ModelOpt MIXED_PRECISION
+            # NVFP4 checkpoints on sm_90a; omit --quantization so the engine auto-selects
+            # ModelOpt NVFP4 Marlin kernels from checkpoint config.json.
             default_attn = AttentionBackend.FA3
             default_gemm = GemmBackend.MARLIN
             default_moe: MoeBackend | None = MoeBackend.TRITON if is_moe else None
-            quant_flag = "moe_wna16" if is_moe else "awq_marlin"
+            quant_flag = None
             is_degraded = True
+            rationale = (
+                f"Hopper {profile.sm_arch.value} lacks native FP4 Tensor Cores; leaving "
+                f"quantization_flag=None allows {vm.engine} to auto-select ModelOpt NVFP4 Marlin "
+                "from checkpoint config.json without forcing moe_wna16 or awq_marlin."
+            )
         else:
             default_attn = AttentionBackend.TRTLLM_MLA if is_mla else AttentionBackend.FLASHINFER
             default_gemm = GemmBackend.FLASHINFER_CUTLASS
@@ -165,6 +172,7 @@ def resolve_vm_backends(vm: AiVmSpec, profile: HardwareProfile) -> ResolvedBacke
         quantization_flag=quant_flag,
         uses_deepgemm_jit=uses_deepgemm_jit,
         is_degraded_compute=is_degraded,
+        rationale=rationale,
     )
 
 
@@ -216,7 +224,7 @@ def _compute_private_overhead_gib(vm: AiVmSpec, total_weights_hbm_gib: float) ->
 
     if vm.runtime_overhead_gib_per_gpu is not None:
         runtime_per_gpu = vm.runtime_overhead_gib_per_gpu
-    elif vm.partition_mode == PartitionMode.EXCLUSIVE:
+    elif vm.partition_mode in (PartitionMode.EXCLUSIVE, PartitionMode.STATIC_COLOCATED):
         runtime_per_gpu = 1.50 + (1.00 if vm.tp_size > 1 else 0.0)
     elif vm.partition_mode == PartitionMode.MIG:
         runtime_per_gpu = 1.00
@@ -245,10 +253,128 @@ def compute_vm_private_overhead_gib(vm: AiVmSpec) -> float:
     return _compute_private_overhead_gib(vm, round(backbone_gib + engram_hbm_gib, 2))
 
 
-def _domain_id_for_vm(vm: AiVmSpec) -> str:
+def _build_static_colocated_domains(
+    vms: tuple[AiVmSpec, ...],
+) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
+    """Group STATIC_COLOCATED VMs sharing physical GPU indices into connected memory domains."""
+    colocated_vms = [v for v in vms if v.partition_mode == PartitionMode.STATIC_COLOCATED]
+    if not colocated_vms:
+        return {}, {}
+
+    gpu_to_vms: dict[int, list[str]] = defaultdict(list)
+    vm_by_id: dict[str, AiVmSpec] = {}
+    for v in colocated_vms:
+        vm_by_id[v.vm_id] = v
+        for g in v.gpu_indices:
+            gpu_to_vms[g].append(v.vm_id)
+
+    visited: set[str] = set()
+    vm_domain_id: dict[str, str] = {}
+    domain_gpus: dict[str, tuple[int, ...]] = {}
+
+    for v in colocated_vms:
+        if v.vm_id in visited:
+            continue
+        queue: list[str] = [v.vm_id]
+        comp_vms: list[str] = []
+        comp_gpu_set: set[int] = set()
+        while queue:
+            cur_id = queue.pop(0)
+            if cur_id in visited:
+                continue
+            visited.add(cur_id)
+            comp_vms.append(cur_id)
+            cur_vm = vm_by_id[cur_id]
+            for g in cur_vm.gpu_indices:
+                comp_gpu_set.add(g)
+                for neighbor_id in gpu_to_vms[g]:
+                    if neighbor_id not in visited:
+                        queue.append(neighbor_id)
+        sorted_gpus = tuple(sorted(comp_gpu_set))
+        if len(sorted_gpus) == 1:
+            d_id = f"static-colocated-gpu{sorted_gpus[0]}"
+        else:
+            d_id = "static-colocated-gpus" + "-".join(str(g) for g in sorted_gpus)
+        domain_gpus[d_id] = sorted_gpus
+        for comp_vm_id in comp_vms:
+            vm_domain_id[comp_vm_id] = d_id
+
+    return vm_domain_id, domain_gpus
+
+
+def _compute_boot_schedule(
+    vms: tuple[AiVmSpec, ...],
+) -> tuple[dict[str, int], dict[str, int], dict[str, tuple[str, ...]]]:
+    """Assign deterministic boot_order, startup_stage, and shared-GPU dependencies.
+
+    All multi-GPU (tp_size > 1 / len(gpu_indices) > 1) STATIC_COLOCATED VMs receive earlier
+    startup_stage and boot_order than single-GPU (tp_size == 1) VMs sharing any physical GPU
+    so TP > 1 engines initialize and pass /health before TP = 1 co-tenants allocate VRAM.
+    """
+    orig_index = {vm.vm_id: idx for idx, vm in enumerate(vms)}
+    prioritized = sorted(
+        vms,
+        key=lambda v: (-len(v.gpu_indices), -v.tp_size, orig_index[v.vm_id]),
+    )
+
+    stage_by_vm: dict[str, int] = {}
+    deps_by_vm: dict[str, tuple[str, ...]] = {}
+    colocated_placed_on_gpu: dict[int, list[str]] = defaultdict(list)
+
+    for vm in prioritized:
+        if vm.partition_mode == PartitionMode.STATIC_COLOCATED:
+            shared_prev: list[str] = []
+            seen_prev: set[str] = set()
+            for g in vm.gpu_indices:
+                for prev_id in colocated_placed_on_gpu[g]:
+                    if prev_id not in seen_prev:
+                        seen_prev.add(prev_id)
+                        shared_prev.append(prev_id)
+            stage = (
+                1 + max(stage_by_vm[prev_id] for prev_id in shared_prev)
+                if shared_prev
+                else 0
+            )
+            stage_by_vm[vm.vm_id] = stage
+            deps_by_vm[vm.vm_id] = tuple(shared_prev)
+            for g in vm.gpu_indices:
+                colocated_placed_on_gpu[g].append(vm.vm_id)
+        else:
+            stage_by_vm[vm.vm_id] = 0
+            deps_by_vm[vm.vm_id] = ()
+
+    boot_sorted = sorted(
+        vms,
+        key=lambda v: (
+            stage_by_vm[v.vm_id],
+            -len(v.gpu_indices),
+            -v.tp_size,
+            orig_index[v.vm_id],
+        ),
+    )
+    boot_order_by_vm = {vm.vm_id: order for order, vm in enumerate(boot_sorted)}
+    # Sort dependency tuples in deterministic boot order.
+    ordered_deps = {
+        vm_id: tuple(sorted(deps, key=lambda dep_id: boot_order_by_vm[dep_id]))
+        for vm_id, deps in deps_by_vm.items()
+    }
+    return boot_order_by_vm, stage_by_vm, ordered_deps
+
+
+def _domain_id_for_vm(
+    vm: AiVmSpec,
+    static_colocated_domains: dict[str, str] | None = None,
+) -> str:
     """Return deterministic, path-safe memory domain identifier for a VM."""
     if vm.partition_mode == PartitionMode.EXCLUSIVE:
         return f"exclusive-{vm.vm_id}"
+    if vm.partition_mode == PartitionMode.STATIC_COLOCATED:
+        if static_colocated_domains and vm.vm_id in static_colocated_domains:
+            return static_colocated_domains[vm.vm_id]
+        sorted_gpus = sorted(vm.gpu_indices)
+        if len(sorted_gpus) == 1:
+            return f"static-colocated-gpu{sorted_gpus[0]}"
+        return "static-colocated-gpus" + "-".join(str(g) for g in sorted_gpus)
     gpu = vm.gpu_indices[0]
     if vm.partition_mode == PartitionMode.MPS:
         return f"mps-gpu{gpu}"
@@ -268,7 +394,7 @@ def _build_env_vars(
     pinned_limit_gib: float | None,
     interconnect_is_pcie_bottlenecked: bool,
 ) -> dict[str, str]:
-    """Build isolated SM-keyed JIT cache, CUDA visibility, and MPS environment variables."""
+    """Build isolated SM-keyed JIT cache, CUDA visibility, safety, and MPS environment variables."""
     jit_base = f"{config.jit_cache_root.rstrip('/')}/{profile.sm_arch.value}/{vm.vm_id}"
     env: dict[str, str] = {
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
@@ -277,8 +403,10 @@ def _build_env_vars(
         "TRITON_CACHE_DIR": f"{jit_base}/triton",
         "CUDA_CACHE_PATH": f"{jit_base}/nv_compute_cache",
         "CUDA_BOX_USE_PATCH": "1" if vm.use_patch else "0",
-        "SGLANG_ENABLE_JIT_DEEPGEMM": "1" if backends.uses_deepgemm_jit else "0",
     }
+    if vm.engine == "sglang":
+        env["SGLANG_ENABLE_JIT_DEEPGEMM"] = "1" if backends.uses_deepgemm_jit else "0"
+        env["SGLANG_ALLOW_LOCAL_MEDIA_FILES"] = "1" if vm.allow_local_media_files else "0"
 
     if config.isolation_mode == IsolationMode.HARD:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(len(vm.gpu_indices)))
@@ -303,8 +431,10 @@ def _build_env_vars(
         assert pinned_limit_gib is not None
         limit_mib = max(1, int(pinned_limit_gib * 1024.0))
         env["CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"] = f"0={limit_mib}M"
+    elif vm.partition_mode == PartitionMode.STATIC_COLOCATED and vm.mps_active_thread_pct is not None:
+        env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = f"{vm.mps_active_thread_pct:g}"
 
-    if vm.partition_mode == PartitionMode.EXCLUSIVE and vm.tp_size > 1:
+    if vm.partition_mode in (PartitionMode.EXCLUSIVE, PartitionMode.STATIC_COLOCATED) and vm.tp_size > 1:
         if interconnect_is_pcie_bottlenecked:
             env["NCCL_P2P_LEVEL"] = "SYS"
         else:
@@ -319,8 +449,41 @@ def _build_launch_command(
     backends: ResolvedBackends,
     mem_fraction_static: float,
 ) -> tuple[str, ...]:
-    """Build deterministic SGLang launch command arguments for an AI VM."""
-    cmd: list[str] = [
+    """Build deterministic SGLang or vLLM launch command arguments for an AI VM."""
+    if vm.engine == "vllm":
+        cmd: list[str] = [
+            "python3",
+            "-m",
+            "vllm.entrypoints.openai.api_server",
+            "--model",
+            vm.workload.hf_repo,
+            "--served-model-name",
+            vm.workload.model_id,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(vm.http_port),
+            "--tensor-parallel-size",
+            str(vm.tp_size),
+            "--gpu-memory-utilization",
+            f"{mem_fraction_static:.3f}",
+            "--max-model-len",
+            str(vm.workload.target_context_tokens),
+            "--enable-prefix-caching",
+        ]
+        if vm.workload.weight_dtype == QuantFormat.AWQ_INT4:
+            cmd.extend(["--quantization", "awq_marlin"])
+        if vm.disable_cuda_graph:
+            cmd.append("--enforce-eager")
+        if vm.reasoning_parser is not None:
+            cmd.extend(["--reasoning-parser", vm.reasoning_parser])
+        if vm.allow_local_media_files and vm.allowed_local_media_path is not None:
+            cmd.extend(["--allowed-local-media-path", vm.allowed_local_media_path])
+        if vm.extra_args:
+            cmd.extend(vm.extra_args)
+        return tuple(cmd)
+
+    cmd = [
         "python3",
         "-m",
         "sglang.launch_server",
@@ -329,15 +492,21 @@ def _build_launch_command(
         "--served-model-name",
         vm.workload.model_id,
         "--enable-metrics",
-        "--host",
-        "0.0.0.0",
-        "--port",
-        str(vm.http_port),
-        "--dist-init-addr",
-        f"127.0.0.1:{vm.master_port}",
-        "--tp-size",
-        str(vm.tp_size),
     ]
+    if vm.enable_cache_report:
+        cmd.append("--enable-cache-report")
+    cmd.extend(
+        [
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(vm.http_port),
+            "--dist-init-addr",
+            f"127.0.0.1:{vm.master_port}",
+            "--tp-size",
+            str(vm.tp_size),
+        ]
+    )
     if vm.ep_size > 1:
         cmd.extend(["--ep-size", str(vm.ep_size)])
     if vm.enable_dp_attention:
@@ -378,7 +547,14 @@ def _build_launch_command(
     if vm.disable_cuda_graph:
         cmd.append("--disable-cuda-graph")
     else:
-        cmd.extend(["--cuda-graph-max-bs", str(vm.cuda_graph_max_bs)])
+        cmd.extend(["--cuda-graph-max-bs-decode", str(vm.cuda_graph_max_bs)])
+
+    if vm.ple_offload_backend != "none":
+        cmd.extend(["--ple-offload-embedding", "--ple-offload-backend", vm.ple_offload_backend])
+    if vm.reasoning_parser is not None:
+        cmd.extend(["--reasoning-parser", vm.reasoning_parser])
+    if vm.extra_args:
+        cmd.extend(vm.extra_args)
 
     return tuple(cmd)
 
@@ -399,6 +575,12 @@ def plan_stack(
         all_diagnostics.append(diag)
         if diag.vm_id is not None and diag.vm_id in vm_diagnostics:
             vm_diagnostics[diag.vm_id].append(diag)
+
+    # 0. Compute deterministic boot order (TP > 1 before TP = 1 on shared GPUs) & co-located domains.
+    boot_order_by_vm, startup_stage_by_vm, depends_on_by_vm = _compute_boot_schedule(config.vms)
+    static_colocated_vm_domains, static_colocated_domain_gpus = _build_static_colocated_domains(
+        config.vms
+    )
 
     # 1. Group VMs by physical GPU and solve exact 8-slot MIG hardware placement per MIG_HOST GPU.
     gpu_vms: dict[int, list[AiVmSpec]] = defaultdict(list)
@@ -429,6 +611,18 @@ def plan_stack(
                     tenancy_class="EXCLUSIVE",
                     mig_enabled=False,
                     assigned_vm_ids=tuple(v.vm_id for v in assigned),
+                )
+            )
+            continue
+
+        if first_mode == PartitionMode.STATIC_COLOCATED:
+            ordered_assigned = sorted(assigned, key=lambda v: boot_order_by_vm[v.vm_id])
+            gpu_plans.append(
+                GpuPhysicalPlan(
+                    gpu_index=gpu,
+                    tenancy_class="STATIC_COLOCATED",
+                    mig_enabled=False,
+                    assigned_vm_ids=tuple(v.vm_id for v in ordered_assigned),
                 )
             )
             continue
@@ -533,11 +727,11 @@ def plan_stack(
             )
         )
 
-    # 2. Group VMs into Memory Domains for exact HBM / MPS accounting.
+    # 2. Group VMs into Memory Domains for exact HBM / MPS / STATIC_COLOCATED accounting.
     domain_vms_map: dict[str, list[AiVmSpec]] = defaultdict(list)
     domain_order: list[str] = []
     for vm in config.vms:
-        d_id = _domain_id_for_vm(vm)
+        d_id = _domain_id_for_vm(vm, static_colocated_vm_domains)
         if d_id not in domain_vms_map:
             domain_order.append(d_id)
         domain_vms_map[d_id].append(vm)
@@ -573,6 +767,61 @@ def plan_stack(
                     ),
                 )
             )
+        if backends.rationale is not None:
+            _record_diag(
+                Diagnostic(
+                    code="HOPPER_NVFP4_MODELOPT_AUTO",
+                    severity=Severity.INFO,
+                    vm_id=vm.vm_id,
+                    gpu_index=vm.gpu_indices[0],
+                    message=f"VM {vm.vm_id}: {backends.rationale}",
+                )
+            )
+
+        if vm.allow_local_media_files:
+            if vm.engine == "vllm" and vm.allowed_local_media_path is None:
+                media_msg = (
+                    f"VM {vm.vm_id} sets allow_local_media_files=True on vLLM without "
+                    "allowed_local_media_path; omitting --allowed-local-media-path to prevent "
+                    "unscoped host filesystem reads."
+                )
+                media_rem = (
+                    "Set allowed_local_media_path to a dedicated read-only directory or revert "
+                    "allow_local_media_files=False."
+                )
+            else:
+                media_msg = (
+                    f"VM {vm.vm_id} enables local filesystem media access "
+                    "(allow_local_media_files=True); ensure only trusted callers can reach this endpoint."
+                )
+                media_rem = (
+                    "Keep allow_local_media_files=False unless local media ingestion is explicitly required."
+                )
+            _record_diag(
+                Diagnostic(
+                    code="LOCAL_MEDIA_FILES_ENABLED",
+                    severity=Severity.WARN,
+                    vm_id=vm.vm_id,
+                    gpu_index=vm.gpu_indices[0],
+                    message=media_msg,
+                    remediation=media_rem,
+                )
+            )
+
+        if vm.engine == "vllm" and vm.ple_offload_backend != "none":
+            _record_diag(
+                Diagnostic(
+                    code="PLE_OFFLOAD_SGLANG_ONLY",
+                    severity=Severity.WARN,
+                    vm_id=vm.vm_id,
+                    gpu_index=vm.gpu_indices[0],
+                    message=(
+                        f"VM {vm.vm_id} sets ple_offload_backend={vm.ple_offload_backend!r} on "
+                        "engine='vllm'; --ple-offload-embedding flags are only emitted for SGLang."
+                    ),
+                    remediation="Use engine='sglang' for PLE offload or set ple_offload_backend='none'.",
+                )
+            )
 
         if vm.workload.engram is not None and vm.workload.engram.placement in (
             EngramPlacement.HYBRID_HBM_CACHE,
@@ -599,17 +848,30 @@ def plan_stack(
     valid_bridge_pairs = {tuple(sorted(pair)) for pair in profile.nvlink_bridge_pairs}
 
     for domain_id in domain_order:
-        d_vms = domain_vms_map[domain_id]
-        lead_vm = d_vms[0]
+        d_vms_raw = domain_vms_map[domain_id]
+        lead_vm = d_vms_raw[0]
         mode = lead_vm.partition_mode
+        d_vms = (
+            sorted(d_vms_raw, key=lambda v: boot_order_by_vm[v.vm_id])
+            if mode == PartitionMode.STATIC_COLOCATED
+            else d_vms_raw
+        )
 
         domain_placement: MigPlacement | None = None
+        domain_gpus: tuple[int, ...] = lead_vm.gpu_indices
         if mode == PartitionMode.EXCLUSIVE:
             domain_total = round(len(lead_vm.gpu_indices) * profile.hbm_gib_per_gpu, 2)
             shared_daemon = 0.0
             max_mps_clients: int | None = None
             mig_profile_name: str | None = None
             mig_slice_id: str | None = None
+        elif mode == PartitionMode.STATIC_COLOCATED:
+            domain_gpus = static_colocated_domain_gpus.get(domain_id, lead_vm.gpu_indices)
+            domain_total = round(len(domain_gpus) * profile.hbm_gib_per_gpu, 2)
+            shared_daemon = 0.0
+            max_mps_clients = None
+            mig_profile_name = None
+            mig_slice_id = None
         elif mode == PartitionMode.MIG:
             gpu = lead_vm.gpu_indices[0]
             mig_slice_id = lead_vm.mig_slice_id or lead_vm.vm_id
@@ -647,10 +909,188 @@ def plan_stack(
             shared_daemon = _MPS_ON_MIG_SHARED_OVERHEAD_GIB
 
         is_mps_domain = mode in (PartitionMode.MPS, PartitionMode.MPS_ON_MIG)
+        is_static_colocated = mode == PartitionMode.STATIC_COLOCATED
         pinned_limits_by_vm: dict[str, float] = {}
         total_thread_pct = 0.0
 
-        if is_mps_domain:
+        # Pre-compute per-GPU HBM budgets & validations for STATIC_COLOCATED domains.
+        colocated_requested_per_gpu: dict[str, float] = {}
+        colocated_prior_on_gpu: dict[int, float] = {g: 0.0 for g in domain_gpus}
+        colocated_safe_cap_per_gpu = round(0.94 * profile.hbm_gib_per_gpu, 2)
+        colocated_total_budget_sum = 0.0
+
+        if is_static_colocated:
+            usable_per_gpu = profile.hbm_gib_per_gpu
+            explicit_ids: set[str] = set()
+            base_per_gpu: dict[str, float] = {}
+            kv_demand_per_gpu: dict[str, float] = {}
+
+            for v in d_vms:
+                b_gib, e_gib, _ = vm_weights[v.vm_id]
+                w_gib = round(b_gib + e_gib, 2)
+                ov_gib = vm_private_overhead[v.vm_id]
+                n_g = float(len(v.gpu_indices))
+                base_per_gpu[v.vm_id] = round((w_gib + ov_gib) / n_g, 2)
+                target_kv_gib = (
+                    float(v.workload.target_context_tokens) * v.workload.kv_bytes_per_token
+                ) / float(BYTES_PER_GIB)
+                kv_demand_per_gpu[v.vm_id] = max(v.min_kv_headroom_gib, target_kv_gib) / n_g
+
+                if v.hbm_budget_gib is not None:
+                    colocated_requested_per_gpu[v.vm_id] = round(v.hbm_budget_gib / n_g, 2)
+                    explicit_ids.add(v.vm_id)
+                elif v.mem_fraction_static is not None:
+                    colocated_requested_per_gpu[v.vm_id] = round(
+                        v.mem_fraction_static * usable_per_gpu, 2
+                    )
+                    explicit_ids.add(v.vm_id)
+
+            auto_vms = [v for v in d_vms if v.vm_id not in explicit_ids]
+            if auto_vms:
+                # Pass 1: compute balanced per-GPU share for multi-GPU auto VMs first.
+                gpu_candidate_by_vm: dict[str, list[float]] = defaultdict(list)
+                for g in domain_gpus:
+                    explicit_on_g = sum(
+                        colocated_requested_per_gpu[v.vm_id]
+                        for v in d_vms
+                        if v.vm_id in explicit_ids and g in v.gpu_indices
+                    )
+                    auto_on_g = [v for v in auto_vms if g in v.gpu_indices]
+                    if not auto_on_g:
+                        continue
+                    base_sum_g = sum(base_per_gpu[v.vm_id] for v in auto_on_g)
+                    spare_g = max(0.0, colocated_safe_cap_per_gpu - explicit_on_g - base_sum_g)
+                    demand_sum_g = sum(kv_demand_per_gpu[v.vm_id] for v in auto_on_g)
+                    for v in auto_on_g:
+                        share = (
+                            kv_demand_per_gpu[v.vm_id] / demand_sum_g
+                            if demand_sum_g > 0.0
+                            else 1.0 / float(len(auto_on_g))
+                        )
+                        gpu_candidate_by_vm[v.vm_id].append(
+                            round(base_per_gpu[v.vm_id] + spare_g * share, 2)
+                        )
+
+                # Lock multi-GPU auto VMs to their bottleneck GPU so TP ranks stay balanced.
+                for v in auto_vms:
+                    if len(v.gpu_indices) > 1:
+                        colocated_requested_per_gpu[v.vm_id] = min(gpu_candidate_by_vm[v.vm_id])
+
+                # Pass 2: assign single-GPU auto VMs using remaining capacity on each GPU.
+                for g in domain_gpus:
+                    fixed_on_g = sum(
+                        colocated_requested_per_gpu[v.vm_id]
+                        for v in d_vms
+                        if v.vm_id in colocated_requested_per_gpu and g in v.gpu_indices
+                    )
+                    single_auto_on_g = [
+                        v
+                        for v in auto_vms
+                        if len(v.gpu_indices) == 1 and v.gpu_indices[0] == g
+                    ]
+                    if not single_auto_on_g:
+                        continue
+                    base_sum_g = sum(base_per_gpu[v.vm_id] for v in single_auto_on_g)
+                    spare_g = max(0.0, colocated_safe_cap_per_gpu - fixed_on_g - base_sum_g)
+                    demand_sum_g = sum(kv_demand_per_gpu[v.vm_id] for v in single_auto_on_g)
+                    for v in single_auto_on_g:
+                        share = (
+                            kv_demand_per_gpu[v.vm_id] / demand_sum_g
+                            if demand_sum_g > 0.0
+                            else 1.0 / float(len(single_auto_on_g))
+                        )
+                        colocated_requested_per_gpu[v.vm_id] = round(
+                            base_per_gpu[v.vm_id] + spare_g * share, 2
+                        )
+
+            # Validate per-GPU cumulative HBM & asymmetric MPS SM-cap across all co-tenants.
+            for g in domain_gpus:
+                gpu_vm_list = [v for v in d_vms if g in v.gpu_indices]
+                total_req_gpu = round(
+                    sum(colocated_requested_per_gpu[v.vm_id] for v in gpu_vm_list), 2
+                )
+                if total_req_gpu > usable_per_gpu + 1e-6:
+                    _record_diag(
+                        Diagnostic(
+                            code="STATIC_COLOCATED_HBM_OVERCOMMIT",
+                            severity=Severity.ERROR,
+                            gpu_index=g,
+                            message=(
+                                f"GPU {g} STATIC_COLOCATED cumulative HBM request "
+                                f"({total_req_gpu:.2f} GiB across {[v.vm_id for v in gpu_vm_list]}) "
+                                f"exceeds usable GPU HBM ({usable_per_gpu:.2f} GiB)."
+                            ),
+                            remediation=(
+                                "Lower mem_fraction_static or hbm_budget_gib across co-tenants "
+                                f"so GPU {g} total stays <= {colocated_safe_cap_per_gpu:.2f} GiB (94%)."
+                            ),
+                        )
+                    )
+                elif total_req_gpu > colocated_safe_cap_per_gpu + 1e-6:
+                    _record_diag(
+                        Diagnostic(
+                            code="STATIC_COLOCATED_HBM_ABOVE_94PCT",
+                            severity=Severity.WARN,
+                            gpu_index=g,
+                            message=(
+                                f"GPU {g} STATIC_COLOCATED cumulative HBM ({total_req_gpu:.2f} GiB) "
+                                f"exceeds 94% safety ceiling ({colocated_safe_cap_per_gpu:.2f} GiB "
+                                f"of {usable_per_gpu:.2f} GiB); capping later-stage co-tenants to "
+                                "preserve CUDA context/fragmentation headroom."
+                            ),
+                            remediation=(
+                                f"Keep cumulative per-GPU allocation <= {colocated_safe_cap_per_gpu:.2f} GiB "
+                                "(<= 0.94 * usable_hbm_gib)."
+                            ),
+                        )
+                    )
+
+                sm_capped_vms = [v for v in gpu_vm_list if v.mps_active_thread_pct is not None]
+                if sm_capped_vms:
+                    gpu_sm_sum = round(
+                        sum(v.mps_active_thread_pct or 0.0 for v in sm_capped_vms), 2
+                    )
+                    if gpu_sm_sum > 100.0 + 1e-6:
+                        _record_diag(
+                            Diagnostic(
+                                code="MPS_SM_OVERSUBSCRIBED",
+                                severity=(
+                                    Severity.WARN
+                                    if config.allow_mps_sm_oversubscription
+                                    else Severity.ERROR
+                                ),
+                                gpu_index=g,
+                                message=(
+                                    f"GPU {g} STATIC_COLOCATED active thread percentages sum to "
+                                    f"{gpu_sm_sum:.1f}% (> 100%)."
+                                ),
+                                remediation=(
+                                    "Adjust asymmetric mps_active_thread_pct caps across co-tenants "
+                                    "on this GPU or allow_mps_sm_oversubscription=true."
+                                ),
+                            )
+                        )
+                elif any(v.tp_size > 1 for v in gpu_vm_list) and any(
+                    v.tp_size == 1 for v in gpu_vm_list
+                ):
+                    _record_diag(
+                        Diagnostic(
+                            code="STATIC_COLOCATED_SM_CONTENTION_ADVISORY",
+                            severity=Severity.INFO,
+                            gpu_index=g,
+                            message=(
+                                f"GPU {g} co-locates TP > 1 and TP = 1 VMs without MPS SM caps "
+                                "(mps_active_thread_pct unset); workloads share SMs competitively."
+                            ),
+                            remediation=(
+                                "Set asymmetric mps_active_thread_pct (e.g. 75% flagship / 30% "
+                                "co-tenant) with an MPS daemon if strict SM isolation is needed."
+                            ),
+                        )
+                    )
+
+            total_pinned_sum = 0.0
+        elif is_mps_domain:
             client_count = len(d_vms)
             gpu = lead_vm.gpu_indices[0]
             assert max_mps_clients is not None
@@ -861,93 +1301,161 @@ def plan_stack(
             else:
                 effective_bw_gbps = profile.intra_domain_bw_gbps
 
-            # HBM budget, KV headroom, and RT-03 mem_fraction_static calculation.
+            # HBM budget, KV headroom, and mode-aware mem_fraction_static calculation.
             pinned_limit: float | None = None
-            if is_mps_domain:
-                pinned_limit = pinned_limits_by_vm[vm.vm_id]
-                effective_hbm_budget_gib = pinned_limit
-                shared_overhead_share_gib = round(shared_daemon / float(len(d_vms)), 3)
-            elif mode == PartitionMode.MIG:
-                effective_hbm_budget_gib = round(max(0.0, domain_total - shared_daemon), 2)
-                shared_overhead_share_gib = shared_daemon
-            else:  # EXCLUSIVE
-                effective_hbm_budget_gib = domain_total
-                shared_overhead_share_gib = 0.0
+            prior_allocated_per_gpu = 0.0
+            free_vram_per_gpu = round(domain_total / float(len(vm.gpu_indices)), 2)
+            static_pool_gib: float | None = None
 
-            physical_available_kv_gib = round(
-                effective_hbm_budget_gib - total_weights_hbm_gib - private_overhead_gib,
-                2,
-            )
-            if vm.mem_fraction_static is not None and domain_total > 0.0:
-                static_pool_gib = vm.mem_fraction_static * domain_total
+            if is_static_colocated:
+                usable_per_gpu = profile.hbm_gib_per_gpu
+                prior_allocated_per_gpu = round(
+                    max(colocated_prior_on_gpu[g] for g in vm.gpu_indices), 2
+                )
+                free_vram_per_gpu = round(max(0.0, usable_per_gpu - prior_allocated_per_gpu), 2)
+                desired_per_gpu = colocated_requested_per_gpu[vm.vm_id]
+                max_cum_on_gpus = max(
+                    colocated_prior_on_gpu[g] + desired_per_gpu for g in vm.gpu_indices
+                )
+                if (
+                    colocated_safe_cap_per_gpu + 1e-6
+                    < max_cum_on_gpus
+                    <= usable_per_gpu + 1e-6
+                ):
+                    capped_per_gpu = round(
+                        max(0.0, colocated_safe_cap_per_gpu - prior_allocated_per_gpu), 2
+                    )
+                else:
+                    capped_per_gpu = desired_per_gpu
+
+                effective_hbm_budget_gib = round(capped_per_gpu * float(len(vm.gpu_indices)), 2)
+                shared_overhead_share_gib = 0.0
+                colocated_total_budget_sum = round(
+                    colocated_total_budget_sum + effective_hbm_budget_gib, 2
+                )
+
+                # Scale --mem-fraction-static against free VRAM for SGLang, or total HBM for vLLM.
+                if vm.engine == "vllm":
+                    effective_mem_frac = round(
+                        max(0.03, min(0.92, capped_per_gpu / usable_per_gpu)), 3
+                    )
+                    static_pool_gib = round(
+                        effective_mem_frac * usable_per_gpu * float(len(vm.gpu_indices)), 2
+                    )
+                else:
+                    if free_vram_per_gpu > 0.0:
+                        effective_mem_frac = round(
+                            max(0.03, min(0.92, capped_per_gpu / free_vram_per_gpu)), 3
+                        )
+                    else:
+                        effective_mem_frac = 0.03
+                    static_pool_gib = round(
+                        effective_mem_frac * free_vram_per_gpu * float(len(vm.gpu_indices)), 2
+                    )
+                recommended_mem_frac = effective_mem_frac
+
+                physical_available_kv_gib = round(
+                    effective_hbm_budget_gib - total_weights_hbm_gib - private_overhead_gib,
+                    2,
+                )
                 static_kv_gib = round(static_pool_gib - total_weights_hbm_gib, 2)
                 available_kv_gib = round(min(physical_available_kv_gib, static_kv_gib), 2)
+
+                for g in vm.gpu_indices:
+                    colocated_prior_on_gpu[g] = round(
+                        colocated_prior_on_gpu[g] + capped_per_gpu, 2
+                    )
             else:
-                static_pool_gib = None
-                available_kv_gib = physical_available_kv_gib
+                if is_mps_domain:
+                    pinned_limit = pinned_limits_by_vm[vm.vm_id]
+                    effective_hbm_budget_gib = pinned_limit
+                    shared_overhead_share_gib = round(shared_daemon / float(len(d_vms)), 3)
+                elif mode == PartitionMode.MIG:
+                    effective_hbm_budget_gib = round(max(0.0, domain_total - shared_daemon), 2)
+                    shared_overhead_share_gib = shared_daemon
+                else:  # EXCLUSIVE
+                    effective_hbm_budget_gib = domain_total
+                    shared_overhead_share_gib = 0.0
+
+                physical_available_kv_gib = round(
+                    effective_hbm_budget_gib - total_weights_hbm_gib - private_overhead_gib,
+                    2,
+                )
+                if vm.mem_fraction_static is not None and domain_total > 0.0:
+                    static_pool_gib = vm.mem_fraction_static * domain_total
+                    static_kv_gib = round(static_pool_gib - total_weights_hbm_gib, 2)
+                    available_kv_gib = round(min(physical_available_kv_gib, static_kv_gib), 2)
+                else:
+                    static_pool_gib = None
+                    available_kv_gib = physical_available_kv_gib
+
+                # RT-03: mem_fraction_static against H_domain (cudaMemGetInfo sees full GPU/MIG slice).
+                if domain_total > 0.0:
+                    if is_mps_domain:
+                        raw_frac = round(
+                            (total_weights_hbm_gib + max(0.0, physical_available_kv_gib))
+                            / domain_total,
+                            3,
+                        )
+                        upper_cap = max(
+                            0.03,
+                            round(
+                                (effective_hbm_budget_gib - private_overhead_gib) / domain_total, 3
+                            ),
+                        )
+                        upper_cap = min(0.92, upper_cap)
+                        recommended_mem_frac = round(max(0.03, min(raw_frac, upper_cap)), 3)
+
+                        max_allowed_override = max(
+                            0.0,
+                            (effective_hbm_budget_gib - private_overhead_gib) / domain_total,
+                        )
+                        if (
+                            vm.mem_fraction_static is not None
+                            and vm.mem_fraction_static > round(max_allowed_override, 3) + 1e-6
+                        ):
+                            _record_diag(
+                                Diagnostic(
+                                    code="MPS_MEM_FRACTION_EXCEEDS_CAP",
+                                    severity=Severity.ERROR,
+                                    vm_id=vm.vm_id,
+                                    gpu_index=vm.gpu_indices[0],
+                                    message=(
+                                        f"VM {vm.vm_id} sets mem_fraction_static="
+                                        f"{vm.mem_fraction_static:.3f}, which exceeds its safe MPS "
+                                        f"ceiling {max_allowed_override:.3f} "
+                                        f"(({effective_hbm_budget_gib:.2f} - {private_overhead_gib:.2f})/"
+                                        f"{domain_total:.2f} GiB) because cudaMemGetInfo() reports "
+                                        "full domain HBM under MPS and private runtime/graph overhead "
+                                        "must remain inside the pinned cap."
+                                    ),
+                                    remediation=(
+                                        f"Set mem_fraction_static <= {recommended_mem_frac:.3f} or "
+                                        "leave it unset for automatic RT-03 calculation."
+                                    ),
+                                )
+                            )
+                    else:
+                        raw_frac = round(
+                            (total_weights_hbm_gib + max(0.0, physical_available_kv_gib))
+                            / domain_total,
+                            3,
+                        )
+                        recommended_mem_frac = round(max(0.03, min(raw_frac, 0.92)), 3)
+                else:
+                    recommended_mem_frac = 0.03
+
+                effective_mem_frac = (
+                    vm.mem_fraction_static
+                    if vm.mem_fraction_static is not None
+                    else recommended_mem_frac
+                )
+
             pre_kv_used_gib = total_weights_hbm_gib + private_overhead_gib
             pre_kv_utilization_pct = (
                 round((pre_kv_used_gib / effective_hbm_budget_gib) * 100.0, 2)
                 if effective_hbm_budget_gib > 0.0
                 else 100.0
-            )
-
-            # RT-03: mem_fraction_static against H_domain (cudaMemGetInfo sees full GPU/MIG slice).
-            if domain_total > 0.0:
-                if is_mps_domain:
-                    raw_frac = round(
-                        (total_weights_hbm_gib + max(0.0, physical_available_kv_gib)) / domain_total,
-                        3,
-                    )
-                    upper_cap = max(
-                        0.03,
-                        round((effective_hbm_budget_gib - private_overhead_gib) / domain_total, 3),
-                    )
-                    upper_cap = min(0.92, upper_cap)
-                    recommended_mem_frac = round(max(0.03, min(raw_frac, upper_cap)), 3)
-
-                    max_allowed_override = max(
-                        0.0,
-                        (effective_hbm_budget_gib - private_overhead_gib) / domain_total,
-                    )
-                    if (
-                        vm.mem_fraction_static is not None
-                        and vm.mem_fraction_static > round(max_allowed_override, 3) + 1e-6
-                    ):
-                        _record_diag(
-                            Diagnostic(
-                                code="MPS_MEM_FRACTION_EXCEEDS_CAP",
-                                severity=Severity.ERROR,
-                                vm_id=vm.vm_id,
-                                gpu_index=vm.gpu_indices[0],
-                                message=(
-                                    f"VM {vm.vm_id} sets mem_fraction_static="
-                                    f"{vm.mem_fraction_static:.3f}, which exceeds its safe MPS "
-                                    f"ceiling {max_allowed_override:.3f} "
-                                    f"(({effective_hbm_budget_gib:.2f} - {private_overhead_gib:.2f})/"
-                                    f"{domain_total:.2f} GiB) because cudaMemGetInfo() reports "
-                                    "full domain HBM under MPS and private runtime/graph overhead "
-                                    "must remain inside the pinned cap."
-                                ),
-                                remediation=(
-                                    f"Set mem_fraction_static <= {recommended_mem_frac:.3f} or "
-                                    "leave it unset for automatic RT-03 calculation."
-                                ),
-                            )
-                        )
-                else:
-                    raw_frac = round(
-                        (total_weights_hbm_gib + max(0.0, physical_available_kv_gib)) / domain_total,
-                        3,
-                    )
-                    recommended_mem_frac = round(max(0.03, min(raw_frac, 0.92)), 3)
-            else:
-                recommended_mem_frac = 0.03
-
-            effective_mem_frac = (
-                vm.mem_fraction_static
-                if vm.mem_fraction_static is not None
-                else recommended_mem_frac
             )
 
             # KV replication & token capacity.
@@ -986,8 +1494,8 @@ def plan_stack(
                     and static_pool_gib < total_weights_hbm_gib
                 ):
                     oom_msg = (
-                        f"VM {vm.vm_id} HBM OOM: explicit mem_fraction_static="
-                        f"{vm.mem_fraction_static:.3f} caps static pool to "
+                        f"VM {vm.vm_id} HBM OOM: effective static fraction="
+                        f"{effective_mem_frac:.3f} caps static pool to "
                         f"{static_pool_gib:.2f} GiB, below model weights "
                         f"({total_weights_hbm_gib:.2f} GiB) on {profile.sku.value}."
                     )
@@ -1005,9 +1513,9 @@ def plan_stack(
                         gpu_index=vm.gpu_indices[0],
                         message=oom_msg,
                         remediation=(
-                            "Increase mem_fraction_static (within safe HBM headroom), move to a "
-                            "higher-HBM SKU, increase GPU count, enable Engram offload, or choose "
-                            "a lower-bit quantization."
+                            "Increase mem_fraction_static or hbm_budget_gib (within safe HBM "
+                            "headroom), move to a higher-HBM SKU, increase GPU count, enable "
+                            "Engram offload, or choose a lower-bit quantization."
                         ),
                     )
                 )
@@ -1075,14 +1583,28 @@ def plan_stack(
             effective_layers = (
                 vm.workload.loop_spec.effective_layers if vm.workload.loop_spec is not None else None
             )
+            vm_container_image = (
+                vm.container_image
+                or config.cuda_image
+                or (
+                    profile.default_vllm_image
+                    if vm.engine == "vllm"
+                    else profile.default_sglang_image
+                )
+            )
 
             vm_results_by_id[vm.vm_id] = VmPlanResult(
                 vm_id=vm.vm_id,
                 name=vm.name,
+                engine=vm.engine,
+                container_image=vm_container_image,
                 sla_tier=vm.sla_tier,
                 partition_mode=mode,
                 gpu_indices=vm.gpu_indices,
                 numa_node=vm.numa_node,
+                boot_order=boot_order_by_vm[vm.vm_id],
+                startup_stage=startup_stage_by_vm[vm.vm_id],
+                depends_on_vms=depends_on_by_vm[vm.vm_id],
                 mig_profile=vm.mig_profile,
                 mig_slice_id=mig_slice_id,
                 mig_placement_start=(
@@ -1092,7 +1614,10 @@ def plan_stack(
                 mps_pinned_mem_limit_gib=pinned_limit,
                 domain_id=domain_id,
                 domain_total_hbm_gib=domain_total,
+                hbm_budget_gib=effective_hbm_budget_gib,
                 effective_hbm_budget_gib=effective_hbm_budget_gib,
+                prior_allocated_hbm_gib=prior_allocated_per_gpu,
+                free_vram_at_launch_gib=free_vram_per_gpu,
                 backbone_weights_gib=backbone_gib,
                 engram_hbm_gib=engram_hbm_gib,
                 engram_host_ram_gib=engram_host_gib,
@@ -1102,6 +1627,7 @@ def plan_stack(
                 shared_overhead_share_gib=shared_overhead_share_gib,
                 available_kv_gib=available_kv_gib,
                 pre_kv_utilization_pct=pre_kv_utilization_pct,
+                mem_fraction_static=effective_mem_frac,
                 recommended_mem_fraction_static=recommended_mem_frac,
                 kv_replication_factor=kv_replication_factor,
                 max_kv_tokens=max_kv_tokens,
@@ -1118,20 +1644,24 @@ def plan_stack(
         domain_weights_and_overhead_rounded = round(domain_weights_and_overhead, 2)
         if is_mps_domain:
             remaining_unallocated = round(domain_total - shared_daemon - total_pinned_sum, 2)
+        elif is_static_colocated:
+            remaining_unallocated = round(domain_total - colocated_total_budget_sum, 2)
         else:
             remaining_unallocated = round(domain_total - domain_weights_and_overhead_rounded, 2)
 
         memory_domains.append(
             MemoryDomainPlan(
                 domain_id=domain_id,
-                gpu_indices=lead_vm.gpu_indices,
+                gpu_indices=domain_gpus,
                 partition_mode=mode,
                 mig_profile=mig_profile_name,
                 mig_slice_id=mig_slice_id,
                 total_hbm_gib=domain_total,
                 shared_daemon_overhead_gib=shared_daemon,
                 allocated_weights_and_overhead_gib=domain_weights_and_overhead_rounded,
-                allocated_pinned_caps_gib=total_pinned_sum,
+                allocated_pinned_caps_gib=(
+                    colocated_total_budget_sum if is_static_colocated else total_pinned_sum
+                ),
                 remaining_unallocated_gib=remaining_unallocated,
                 mps_client_count=len(d_vms) if is_mps_domain else 0,
                 mps_max_clients=max_mps_clients,

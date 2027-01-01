@@ -773,16 +773,19 @@ def test_mixed_quant_backend_dispatcher_matrix_and_overrides() -> None:
     assert r_b300_mxfp4.quantization_flag == "mxfp4"
     assert r_b300_mxfp4.is_degraded_compute is False
 
-    # Hopper NVFP4 fallback -> valid upstream SGLang W4A16 flags (moe_wna16 + triton for MoE, awq_marlin for dense)
+    # Hopper NVFP4 fallback -> omit --quantization so SGLang auto-selects ModelOpt NVFP4 Marlin
+    # from checkpoint config.json (no forced moe_wna16 or awq_marlin); awq_marlin kept only for AWQ_INT4.
     r_h100_nvfp4 = resolve_vm_backends(_make_vm(QuantFormat.NVFP4, is_mla=True, num_experts=64), h100)
     assert r_h100_nvfp4.attention_backend == AttentionBackend.FA3
     assert r_h100_nvfp4.gemm_backend == GemmBackend.MARLIN
     assert r_h100_nvfp4.moe_runner_backend == MoeBackend.TRITON
-    assert r_h100_nvfp4.quantization_flag == "moe_wna16"
+    assert r_h100_nvfp4.quantization_flag is None
+    assert r_h100_nvfp4.rationale is not None
+    assert "ModelOpt NVFP4 Marlin" in r_h100_nvfp4.rationale
     assert r_h100_nvfp4.is_degraded_compute is True
 
     r_h100_nvfp4_dense = resolve_vm_backends(_make_vm(QuantFormat.NVFP4, is_mla=False, num_experts=None), h100)
-    assert r_h100_nvfp4_dense.quantization_flag == "awq_marlin"
+    assert r_h100_nvfp4_dense.quantization_flag is None
     assert r_h100_nvfp4_dense.moe_runner_backend is None
     assert r_h100_nvfp4_dense.is_degraded_compute is True
 
@@ -952,11 +955,13 @@ def test_calculator_sglang_cli_flags_and_mem_fraction_static_oom_and_mps_overhea
     b300_cmd = b300_plan.vms[0].launch_command
     assert b300_cmd[b300_cmd.index("--fp4-gemm-backend") + 1] == "flashinfer_cutlass"
 
-    # 3. Hopper FP4 NEVER emits invalid --quantization w4a16 or --moe-runner-backend marlin.
+    # 3. Hopper FP4 NEVER forces invalid --quantization w4a16, moe_wna16, or awq_marlin.
     h200_plan = plan_stack(load_stack_config(STACKS_DIR / "dual_750b_8x_h200_hybrid.yaml"))
     for vm_res in h200_plan.vms:
         assert "w4a16" not in vm_res.launch_command
-        assert vm_res.launch_command[vm_res.launch_command.index("--quantization") + 1] == "moe_wna16"
+        assert "--quantization" not in vm_res.launch_command
+        assert "moe_wna16" not in vm_res.launch_command
+        assert "awq_marlin" not in vm_res.launch_command
         assert vm_res.launch_command[vm_res.launch_command.index("--moe-runner-backend") + 1] == "triton"
 
     # 4. Explicit mem_fraction_static too small for model weights on EXCLUSIVE VM MUST be OOM!

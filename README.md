@@ -3,11 +3,12 @@
 [![Gate-1 Offline CUDA CI](https://github.com/vantbhp/cuda-magic-box/actions/workflows/gate1.yml/badge.svg)](https://github.com/vantbhp/cuda-magic-box/actions/workflows/gate1.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
-[![Stage: v0.1.1-gate1](https://img.shields.io/badge/Stage-v0.1.1--gate1-2E7D32.svg)](docs/BREV_GATE2_RUNBOOK.md)
+[![Stage: v0.1.2-gate2](https://img.shields.io/badge/Stage-v0.1.2--gate2-2E7D32.svg)](docs/BREV_GATE2_RUNBOOK.md)
+[![Security Policy](https://img.shields.io/badge/Security-SECURITY.md-1565C0.svg)](SECURITY.md)
 
-**VMware for AI Inference — Mixed-Quantization GPU Hypervisor, Surgical SGLang/FlashInfer/DeepGEMM Patch Kit & Offline Gate-1 CUDA Verifier for NVIDIA Hopper & Blackwell (`sm_90a` / `sm_100a` / `sm_103a`).**
+**VMware for AI Inference: Mixed-Quantization GPU Hypervisor, Surgical SGLang/FlashInfer/DeepGEMM Patch Kit & Offline Gate-1 CUDA Verifier for NVIDIA Hopper & Blackwell (`sm_90a` / `sm_100a` / `sm_103a`).**
 
-`cuda-magic-box` turns `1×`, `2×`, `4×`, and `8×` NVIDIA Hopper and Blackwell nodes (`H100 SXM`, `H100 NVL`, `H200 SXM`, `B200 SXM`, `B300 SXM`) into deterministic, hardware-isolated AI inference hypervisors powering Flamo's multi-model agentic inference over upstream **SGLang + FlashInfer + TensorRT-LLM kernels + DeepGEMM + CUDA Graph**. It combines an exact 8-slot MIG hardware placement solver, MPS and Blackwell MPS-on-MIG tenant accounting, mixed-quantization (`NVFP4` / `MXFP4` / `FP8_E4M3` / `AWQ_INT4` / `BF16`) backend resolution, Docker Compose & host hypervisor script emission, silent-fallback detection, and CPU-only CUDA 12.9 Gate-1 offline `.cubin` / SASS verification.
+`cuda-magic-box` turns `1×`, `2×`, `4×`, and `8×` NVIDIA Hopper and Blackwell nodes (`H100 SXM`, `H100 NVL`, `H200 SXM`, `B200 SXM`, `B300 SXM`) into deterministic, hardware-isolated AI inference hypervisors powering Flamo's multi-model agentic inference over upstream **SGLang + vLLM + FlashInfer + TensorRT-LLM kernels + DeepGEMM + CUDA Graph**. It combines an exact 8-slot MIG hardware placement solver, MPS, Blackwell MPS-on-MIG, and `STATIC_COLOCATED` multi-engine co-tenancy (`TP > 1` staged boot order + free-VRAM-relative `--mem-fraction-static` scaling), mixed-quantization (`NVFP4` / `MXFP4` / `FP8_E4M3` / `AWQ_INT4` / `BF16`) backend resolution, Docker Compose & host hypervisor script emission, silent-fallback detection, and CPU-only CUDA 12.9 Gate-1 offline `.cubin` / SASS verification.
 
 ---
 
@@ -16,7 +17,7 @@
 | Mode | Target Topologies | Isolation & Virtualization | Example Workloads & Presets |
 | --- | --- | --- | --- |
 | **1. Single-GPU Multi-Tenant VMware** | `1× H100 SXM`, `1× H100 NVL`, `1× H200 SXM`, `1× B300 SXM` | Exact 8-slot **MIG** (`nvidia-smi mig -cgi ... -C`), **MPS** (`ACTIVE_THREAD_PERCENTAGE` + `PINNED_DEVICE_MEM_LIMIT`), and Blackwell **MPS-on-MIG** | [`vmware_1x_h100_mig_4g3g.yaml`](configs/stacks/vmware_1x_h100_mig_4g3g.yaml), [`vmware_1x_h100nvl_mig_4vm.yaml`](configs/stacks/vmware_1x_h100nvl_mig_4vm.yaml), [`vmware_1x_h200_mps_3vm.yaml`](configs/stacks/vmware_1x_h200_mps_3vm.yaml), [`vmware_1x_b300_mps_on_mig.yaml`](configs/stacks/vmware_1x_b300_mps_on_mig.yaml) |
-| **2. Paired & Hybrid PCIe Bridge Serving** | `2× H100 NVL`, `4× H100 NVL` | Exclusive NVLink-4 bridge pair (`600 GB/s`) co-scheduled alongside independent MIG/MPS GPUs on the same node | [`paired_2x_h100nvl_tp2.yaml`](configs/stacks/paired_2x_h100nvl_tp2.yaml), [`hybrid_4x_h100nvl_pair_mig_mps.yaml`](configs/stacks/hybrid_4x_h100nvl_pair_mig_mps.yaml) |
+| **2. Paired, Static Co-Located & Hybrid PCIe Bridge Serving** | `2× H100 NVL`, `4× H100 NVL` | Exclusive NVLink-4 bridge pair (`600 GB/s`), `STATIC_COLOCATED` multi-engine co-tenancy (`vLLM TP=2` + `SGLang TP=1` with staged `/health` boot order & free-VRAM scaling), and independent MIG/MPS GPUs | [`paired_2x_h100nvl_tp2.yaml`](configs/stacks/paired_2x_h100nvl_tp2.yaml), [`colocated_2x_h100nvl_3model.yaml`](configs/stacks/colocated_2x_h100nvl_3model.yaml), [`hybrid_4x_h100nvl_pair_mig_mps.yaml`](configs/stacks/hybrid_4x_h100nvl_pair_mig_mps.yaml) |
 | **3. Scale-Out 8-GPU Dual-750B (4+4)** | `8× B300 SXM`, `8× B200 SXM`, `8× H200 SXM` | Two hard-isolated 4-GPU NUMA islands (`GPUs 0–3` + `GPUs 4–7`) over NVSwitch-4/5 hosting `DeepSeek-V4.1-Flash-1214` + `GLM-5.4` | [`dual_750b_8x_b300.yaml`](configs/stacks/dual_750b_8x_b300.yaml), [`dual_750b_8x_b200.yaml`](configs/stacks/dual_750b_8x_b200.yaml), [`dual_750b_8x_h200_hybrid.yaml`](configs/stacks/dual_750b_8x_h200_hybrid.yaml) |
 
 ---
@@ -27,8 +28,8 @@ We enforce strict empirical separation between offline CUDA toolchain verificati
 
 | Verification Gate | Environment | Status | What Is Verified |
 | --- | --- | --- | --- |
-| **Gate 1 — Offline CUDA 12.9 CI** | CPU-only Docker (`CUDA 12.9` `nvcc` + `cuobjdump`, zero `/dev/nvidia*`) on GitHub Actions | **Verified (`v0.1.1-gate1`)** | Real `nvcc -cubin` compilation of `engram_hbm_gather`, `glm_loop_fused_pass`, and `negative_spill_trap` to `sm_90a`, `sm_100a`, and `sm_103a` (9 `.cubin` + 9 `.ptxas.log` + 9 `.sass`); static SASS & `ptxas` audit (`SASS-01`..`SASS-05`: register budget, zero local-memory spill, occupancy, SMEM budget, vectorized `LDG.E.128` loads); negative `SASS-02` spill-trap self-test across all 3 architectures; host C++20 shared library math parity (`libcmb_cpu_parity.so`); exact 8-slot MIG solver, MPS/MPS-on-MIG accounting, HBM/KV planner, hardened emitter & `export-mesh` CLI across all 9 presets; backend & SGLang log fallback auditor; hardware doctor; CLI E2E; `ruff`, `mypy --strict`, `gitleaks`, `uv lock --check`, SPDX & anti-mockup gates |
-| **Gate 2 — NVIDIA Brev Silicon** | Tiered Brev nodes (`1× H100`/`H100 NVL` -> `2×/4×` -> `8× B300 SXM`) | **Pending** ([Runbook](docs/BREV_GATE2_RUNBOOK.md)) | Physical `.cubin` execution vs `libcmb_cpu_parity.so`, Nsight Compute (`ncu`) zero-spill hardware counters, CUDA Graph capture & replay, live `nvidia-smi mig` + MPS daemon isolation, `nccl-tests` scaling, SGLang `--load-format dummy` and real Dual-750B checkpoint telemetry |
+| **Gate 1: Offline CUDA 12.9 CI** | CPU-only Docker (`CUDA 12.9` `nvcc` + `cuobjdump`, zero `/dev/nvidia*`) on GitHub Actions | **Verified (`v0.1.2-gate2`)** | Real `nvcc -cubin` compilation of `engram_hbm_gather`, `glm_loop_fused_pass`, and `negative_spill_trap` to `sm_90a`, `sm_100a`, and `sm_103a` (9 `.cubin` + 9 `.ptxas.log` + 9 `.sass`); static SASS & `ptxas` audit (`SASS-01`..`SASS-05`: register budget, zero local-memory spill, occupancy, SMEM budget, vectorized `LDG.E.128` loads); negative `SASS-02` spill-trap self-test across all 3 architectures; host C++20 shared library math parity (`libcmb_cpu_parity.so`); exact 8-slot MIG solver, MPS/MPS-on-MIG/`STATIC_COLOCATED` accounting, staged boot order, free-VRAM-relative scaling, SGLang `dev-cu13` + vLLM launchers, hardened emitter & `export-mesh` CLI across all 10 presets; backend & SGLang log fallback auditor; hardware doctor; CLI E2E; `ruff`, `mypy --strict`, `gitleaks`, `uv lock --check`, SPDX & anti-mockup gates |
+| **Gate 2: NVIDIA Brev Silicon** | Tiered Brev nodes (`1× H100`/`H100 NVL` -> `2×/4×` -> `8× B300 SXM`) | **In Progress (`v0.1.2-gate2`)** ([Runbook](docs/BREV_GATE2_RUNBOOK.md)) | Physical `.cubin` execution vs `libcmb_cpu_parity.so`, Nsight Compute (`ncu`) zero-spill hardware counters, CUDA Graph capture & replay, live `nvidia-smi mig` + MPS daemon + `STATIC_COLOCATED` multi-engine co-tenancy (`vLLM TP=2` + `SGLang TP=1` PLE pinned), `nccl-tests` scaling, and real checkpoint serving |
 
 ---
 
@@ -63,8 +64,9 @@ cuda-box plan configs/stacks/vmware_1x_h100nvl_mig_4vm.yaml --strict
 cuda-box plan configs/stacks/vmware_1x_h200_mps_3vm.yaml --strict
 cuda-box plan configs/stacks/vmware_1x_b300_mps_on_mig.yaml --strict
 
-# 2. Plan paired / hybrid H100 NVL & 8-GPU Dual-750B nodes
+# 2. Plan paired, static co-located / hybrid H100 NVL & 8-GPU Dual-750B nodes
 cuda-box plan configs/stacks/paired_2x_h100nvl_tp2.yaml --strict
+cuda-box plan configs/stacks/colocated_2x_h100nvl_3model.yaml --json
 cuda-box plan configs/stacks/hybrid_4x_h100nvl_pair_mig_mps.yaml --strict
 cuda-box plan configs/stacks/dual_750b_8x_b300.yaml --strict
 cuda-box plan configs/stacks/dual_750b_8x_b200.yaml --strict
@@ -74,9 +76,9 @@ cuda-box plan configs/stacks/dual_750b_8x_h200_hybrid.yaml --json
 cuda-box emit configs/stacks/dual_750b_8x_b300.yaml --out-dir ./deploy_b300 --format all
 
 # 4. Export a validated magic-box-mesh/v1 config (or magic-box-node/v1 --fragment)
-cuda-box export-mesh configs/stacks/dual_750b_8x_b300.yaml \
-  --node-id brev-b300-01 --tailscale-ip 100.64.10.1 --cost-tier flagship \
-  --output ./mesh-b300.yaml
+cuda-box export-mesh configs/stacks/colocated_2x_h100nvl_3model.yaml \
+  --node-id brev-h100nvl-01 --tailscale-ip 100.64.10.1 --cost-tier workhorse \
+  --fail-fast-on-saturated --output ./mesh-h100nvl.yaml
 
 # 5. Run hardware & topology doctor (mock or live host)
 cuda-box doctor --mock-topology b300 --stack configs/stacks/dual_750b_8x_b300.yaml
@@ -140,6 +142,12 @@ The runner emits deterministic verification artifacts under `reports/` (`gate1_r
 | [**`rocm-magic-box`**](https://github.com/vantbhp/rocm-magic-box) | AMD Instinct `MI300X` / `MI325X` (`gfx942`) & `MI350X` / `MI355X` (`gfx950`) | SGLang + AITER + HIP + XCD (`SPX/DPX/QPX/CPX`) |
 | [**`nki-magic-box`**](https://github.com/vantbhp/nki-magic-box) | AWS Trainium (`trn1` / `trn2` / `trn3`) | NKI + 2D Torus Planner + `neuronx-cc` `.neff` CI |
 | [**`tpu-magic-box`**](https://github.com/vantbhp/tpu-magic-box) | Google Cloud TPU | JAX / Pallas Backend |
+
+---
+
+## Security & Trust Boundary
+
+`cuda-magic-box` binds emitted engine endpoints strictly to `127.0.0.1` by default, disables local filesystem media reads (`allow_local_media_files: false`), validates all CLI/path inputs against injection, and requires a trusted authenticated gateway (`magic-box-mesh` over private Tailnet/VPC or an enterprise WAF) for external access. See [`SECURITY.md`](SECURITY.md) for full details and vulnerability disclosure instructions.
 
 ---
 

@@ -29,6 +29,7 @@ _HARDWARE_SLICE_KIND: dict[PartitionMode, str] = {
     PartitionMode.MIG: "nvidia_mig",
     PartitionMode.MPS: "nvidia_mps",
     PartitionMode.MPS_ON_MIG: "nvidia_mps_on_mig",
+    PartitionMode.STATIC_COLOCATED: "nvidia_static_colocated",
 }
 _SLA_PRIORITY: dict[str, int] = {
     "realtime": 10,
@@ -166,6 +167,7 @@ def build_mesh_export_document(
     tailscale_ip: str = "100.64.10.1",
     cost_tier: str = "flagship",
     fragment: bool = False,
+    fail_fast_on_saturated: bool = False,
     provider: str = "nvidia_brev",
     region: str = "brev-us-west",
     environment: Literal["production", "staging", "dev", "gate1_mock"] = "production",
@@ -257,12 +259,21 @@ def build_mesh_export_document(
             assert vm_res.mps_pinned_mem_limit_gib is not None
             hw_slice["mps_active_thread_pct"] = vm_res.mps_active_thread_pct
             hw_slice["mps_pinned_mem_limit_gib"] = vm_res.mps_pinned_mem_limit_gib
+        elif (
+            vm_res.partition_mode == PartitionMode.STATIC_COLOCATED
+            and vm_res.mps_active_thread_pct is not None
+        ):
+            hw_slice["mps_active_thread_pct"] = vm_res.mps_active_thread_pct
 
         if vm_res.partition_mode in (PartitionMode.EXCLUSIVE, PartitionMode.MIG):
             hbm_budget_gib = vm_res.domain_total_hbm_gib
         else:
             hbm_budget_gib = vm_res.effective_hbm_budget_gib
 
+        engine_name = vm_spec.engine
+        telemetry_adapter = (
+            "vllm_prometheus" if engine_name == "vllm" else "sglang_prometheus"
+        )
         dp_size = vm_spec.tp_size if (vm_spec.enable_dp_attention and vm_spec.tp_size > 1) else 1
         slice_entry: dict[str, Any] = {
             "slice_id": slice_id,
@@ -271,7 +282,7 @@ def build_mesh_export_document(
             "endpoint": f"http://{tailscale_ip}:{vm_spec.http_port}",
             "health_path": "/health",
             "metrics_path": "/metrics",
-            "telemetry_adapter": "sglang_prometheus",
+            "telemetry_adapter": telemetry_adapter,
             "hbm_budget_gib": hbm_budget_gib,
             "max_context_tokens": vm_spec.workload.target_context_tokens,
             "use_patch": vm_spec.use_patch,
@@ -296,7 +307,7 @@ def build_mesh_export_document(
             "fabric_domain_id": domain_id,
             "weight_dtype": vm_spec.workload.weight_dtype.value,
             "require_native_quant": require_native_quant,
-            "engine": "sglang",
+            "engine": engine_name,
             "patch_mode": patch_mode,
             "patch_env_var": "CUDA_BOX_USE_PATCH",
             "cost_tier": norm_cost_tier,
@@ -345,7 +356,7 @@ def build_mesh_export_document(
             "cluster_id": cluster_id,
             "environment": environment,
             "owner": "cuda-magic-box",
-            "revision": f"v{__version__}-gate1",
+            "revision": f"v{__version__}-gate2",
             "labels": {
                 "hypervisor": "cuda-magic-box",
                 "sku": plan.sku.value.lower(),
@@ -374,6 +385,7 @@ def build_mesh_export_document(
                 "max_queue_ref": 16,
                 "kv_soft_cap": 0.80,
                 "kv_hard_cap": 0.95,
+                "fail_fast_on_all_saturated": fail_fast_on_saturated,
                 "epsilon_tie_band": 0.02,
                 "cost_tier_scores": {
                     "spot_burst": 0.15,
@@ -445,6 +457,7 @@ def render_mesh_export_yaml(
     tailscale_ip: str = "100.64.10.1",
     cost_tier: str = "flagship",
     fragment: bool = False,
+    fail_fast_on_saturated: bool = False,
     provider: str = "nvidia_brev",
     region: str = "brev-us-west",
     environment: Literal["production", "staging", "dev", "gate1_mock"] = "production",
@@ -458,6 +471,7 @@ def render_mesh_export_yaml(
         tailscale_ip=tailscale_ip,
         cost_tier=cost_tier,
         fragment=fragment,
+        fail_fast_on_saturated=fail_fast_on_saturated,
         provider=provider,
         region=region,
         environment=environment,
@@ -480,6 +494,7 @@ def export_mesh_file(
     tailscale_ip: str = "100.64.10.1",
     cost_tier: str = "flagship",
     fragment: bool = False,
+    fail_fast_on_saturated: bool = False,
 ) -> Path:
     """Render and write mesh YAML directly to output_path."""
     rendered = render_mesh_export_yaml(
@@ -490,6 +505,7 @@ def export_mesh_file(
         tailscale_ip=tailscale_ip,
         cost_tier=cost_tier,
         fragment=fragment,
+        fail_fast_on_saturated=fail_fast_on_saturated,
     )
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)

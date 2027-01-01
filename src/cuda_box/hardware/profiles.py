@@ -105,6 +105,7 @@ class HardwareProfile(StrictModel):
     min_driver_cuda129: str
     tdp_watts: PositiveInt
     default_sglang_image: str
+    default_vllm_image: str = "vllm/vllm-openai:latest"
     mig_profiles: dict[str, MigProfileSpec]
 
     @property
@@ -136,7 +137,7 @@ HARDWARE_PROFILES: dict[CudaSKU, HardwareProfile] = {
         min_driver_sku="535.104.05",
         min_driver_cuda129="575.51.03",
         tdp_watts=700,
-        default_sglang_image="lmsysorg/sglang:v0.4.9.post2-cu126",
+        default_sglang_image="lmsysorg/sglang:dev-cu13",
         mig_profiles=_make_mig_profiles(
             g1_name="1g.10gb",
             g1_2x_name="1g.20gb",
@@ -167,7 +168,7 @@ HARDWARE_PROFILES: dict[CudaSKU, HardwareProfile] = {
         min_driver_sku="535.104.05",
         min_driver_cuda129="575.51.03",
         tdp_watts=400,
-        default_sglang_image="lmsysorg/sglang:v0.4.9.post2-cu126",
+        default_sglang_image="lmsysorg/sglang:dev-cu13",
         mig_profiles=_make_mig_profiles(
             g1_name="1g.12gb",
             g1_2x_name="1g.24gb",
@@ -196,7 +197,7 @@ HARDWARE_PROFILES: dict[CudaSKU, HardwareProfile] = {
         min_driver_sku="550.54.14",
         min_driver_cuda129="575.51.03",
         tdp_watts=700,
-        default_sglang_image="lmsysorg/sglang:v0.4.9.post2-cu126",
+        default_sglang_image="lmsysorg/sglang:dev-cu13",
         mig_profiles=_make_mig_profiles(
             g1_name="1g.18gb",
             g1_2x_name="1g.35gb",
@@ -225,7 +226,7 @@ HARDWARE_PROFILES: dict[CudaSKU, HardwareProfile] = {
         min_driver_sku="570.86.15",
         min_driver_cuda129="575.51.03",
         tdp_watts=1000,
-        default_sglang_image="lmsysorg/sglang:v0.4.9.post2-cu129-blackwell",
+        default_sglang_image="lmsysorg/sglang:dev-cu13",
         mig_profiles=_make_mig_profiles(
             g1_name="1g.23gb",
             g1_2x_name="1g.45gb",
@@ -254,7 +255,7 @@ HARDWARE_PROFILES: dict[CudaSKU, HardwareProfile] = {
         min_driver_sku="580.82.07",
         min_driver_cuda129="580.82.07",
         tdp_watts=1100,
-        default_sglang_image="lmsysorg/sglang:v0.4.9.post2-cu129-blackwell",
+        default_sglang_image="lmsysorg/sglang:dev-cu13",
         mig_profiles=_make_mig_profiles(
             g1_name="1g.34gb",
             g1_2x_name="1g.67gb",

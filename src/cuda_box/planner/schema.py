@@ -15,6 +15,40 @@ DEC_GB_TO_GIB: float = float(BYTES_PER_GB_DEC) / float(BYTES_PER_GIB)
 
 _VM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _SAFE_ABS_POSIX_PATH_RE = re.compile(r"^/(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+/?$")
+_REASONING_PARSER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_EXTRA_ARG_FORBIDDEN_CHARS: frozenset[str] = frozenset(";|&`$<>'\"\\()\n\r")
+_EXTRA_ARG_BANNED_FLAGS: frozenset[str] = frozenset(
+    {
+        "--host",
+        "--port",
+        "--api-key",
+        "--dist-init-addr",
+        "--allowed-local-media-path",
+        "--allow-local-media-files",
+        "--enable-local-media",
+        "--ssl-keyfile",
+        "--ssl-certfile",
+    }
+)
+
+
+def _validate_extra_args(tokens: list[str], vm_id: str) -> None:
+    """Reject shell metacharacters, control chars, and unsafe safety/bind flag overrides."""
+    for tok in tokens:
+        if not tok or not tok.strip():
+            raise ValueError(f"VM {vm_id}: extra_args cannot contain empty or blank tokens.")
+        for ch in tok:
+            if ord(ch) < 32 or ord(ch) == 127 or ch in _EXTRA_ARG_FORBIDDEN_CHARS:
+                raise ValueError(
+                    f"VM {vm_id}: extra_args token {tok!r} contains forbidden shell metacharacter "
+                    f"or control character {ch!r}."
+                )
+        flag = tok.split("=", 1)[0].strip().lower()
+        if flag in _EXTRA_ARG_BANNED_FLAGS:
+            raise ValueError(
+                f"VM {vm_id}: extra_args cannot override safety/bind flag {flag!r}; "
+                "use the dedicated validated AiVmSpec fields instead."
+            )
 
 
 def _validate_clean_abs_posix_path(value: str, field_name: str) -> str:
@@ -93,6 +127,7 @@ class PartitionMode(StrEnum):
     MIG = "mig"
     MPS = "mps"
     MPS_ON_MIG = "mps_on_mig"
+    STATIC_COLOCATED = "static_colocated"
 
 
 class IsolationMode(StrEnum):
@@ -226,10 +261,12 @@ class ModelWorkloadSpec(StrictModel):
 
 
 class AiVmSpec(StrictModel):
-    """One virtualized AI inference VM (whole-GPU island, MIG slice, MPS tenant, or MPS-on-MIG)."""
+    """One virtualized AI inference VM (whole-GPU island, MIG slice, MPS tenant, MPS-on-MIG, or static co-located)."""
 
     vm_id: str
     name: str
+    engine: Literal["sglang", "vllm"] = "sglang"
+    container_image: str | None = None
     sla_tier: Literal["realtime", "standard", "batch"] = "standard"
     partition_mode: PartitionMode = PartitionMode.EXCLUSIVE
     gpu_indices: tuple[int, ...] = Field(min_length=1, max_length=8)
@@ -239,6 +276,7 @@ class AiVmSpec(StrictModel):
     mig_placement_start: int | None = Field(default=None, ge=0, le=6)
     mps_active_thread_pct: float | None = Field(default=None, gt=0.0, le=100.0)
     mps_pinned_mem_limit_gib: PositiveFloat | None = None
+    hbm_budget_gib: PositiveFloat | None = None
     http_port: int = Field(ge=1024, le=65535)
     master_port: int = Field(ge=1024, le=65535)
     tp_size: PositiveInt = 1
@@ -251,6 +289,12 @@ class AiVmSpec(StrictModel):
     cuda_graph_max_bs: PositiveInt = 64
     disable_cuda_graph: bool = False
     mem_fraction_static: float | None = Field(default=None, gt=0.02, le=0.95)
+    ple_offload_backend: Literal["none", "pinned", "cpu"] = "none"
+    reasoning_parser: str | None = None
+    extra_args: list[str] = Field(default_factory=list)
+    allow_local_media_files: bool = False
+    allowed_local_media_path: str | None = None
+    enable_cache_report: bool = True
     runtime_overhead_gib_per_gpu: float | None = Field(default=None, ge=0.0)
     cuda_graph_workspace_gib_per_gpu: float | None = Field(default=None, ge=0.0)
     activation_workspace_gib_per_gpu: float | None = Field(default=None, ge=0.0)
@@ -266,6 +310,24 @@ class AiVmSpec(StrictModel):
             )
         if len(set(self.gpu_indices)) != len(self.gpu_indices):
             raise ValueError(f"VM {self.vm_id}: duplicate GPU index in {self.gpu_indices}.")
+        if self.reasoning_parser is not None and not _REASONING_PARSER_RE.fullmatch(
+            self.reasoning_parser
+        ):
+            raise ValueError(
+                f"VM {self.vm_id}: invalid reasoning_parser {self.reasoning_parser!r}; "
+                "must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$."
+            )
+        if self.extra_args:
+            _validate_extra_args(self.extra_args, self.vm_id)
+        if self.allowed_local_media_path is not None:
+            _validate_clean_abs_posix_path(
+                self.allowed_local_media_path, "allowed_local_media_path"
+            )
+            if not self.allow_local_media_files:
+                raise ValueError(
+                    f"VM {self.vm_id}: allowed_local_media_path requires "
+                    "allow_local_media_files=True."
+                )
 
         # RT-01: Hard ban on multi-GPU TP/EP under MIG, MPS, or MPS_ON_MIG.
         if self.partition_mode == PartitionMode.EXCLUSIVE:
@@ -276,6 +338,32 @@ class AiVmSpec(StrictModel):
             if self.mps_active_thread_pct is not None or self.mps_pinned_mem_limit_gib is not None:
                 raise ValueError(
                     f"VM {self.vm_id}: EXCLUSIVE mode cannot specify MPS thread/memory limits."
+                )
+            if self.tp_size > len(self.gpu_indices):
+                raise ValueError(
+                    f"VM {self.vm_id}: tp_size ({self.tp_size}) exceeds assigned GPUs "
+                    f"({len(self.gpu_indices)})."
+                )
+            if self.ep_size > len(self.gpu_indices):
+                raise ValueError(
+                    f"VM {self.vm_id}: ep_size ({self.ep_size}) exceeds assigned GPUs "
+                    f"({len(self.gpu_indices)})."
+                )
+            if not self.enable_dp_attention and self.tp_size < len(self.gpu_indices):
+                raise ValueError(
+                    f"VM {self.vm_id}: tp_size ({self.tp_size}) is less than assigned GPUs "
+                    f"({len(self.gpu_indices)}) with enable_dp_attention=False; idle GPUs "
+                    "would over-count HBM capacity."
+                )
+        elif self.partition_mode == PartitionMode.STATIC_COLOCATED:
+            if self.mig_profile is not None or self.mig_slice_id is not None:
+                raise ValueError(
+                    f"VM {self.vm_id}: STATIC_COLOCATED mode cannot specify mig_profile or mig_slice_id."
+                )
+            if self.mps_pinned_mem_limit_gib is not None:
+                raise ValueError(
+                    f"VM {self.vm_id}: STATIC_COLOCATED mode cannot set mps_pinned_mem_limit_gib "
+                    "(use hbm_budget_gib or mem_fraction_static)."
                 )
             if self.tp_size > len(self.gpu_indices):
                 raise ValueError(
@@ -356,7 +444,9 @@ class HypervisorStackConfig(StrictModel):
 
         seen_vm_ids: set[str] = set()
         seen_ports: set[int] = set()
-        gpu_tenancy_class: dict[int, Literal["EXCLUSIVE", "MPS", "MIG_HOST"]] = {}
+        gpu_tenancy_class: dict[
+            int, Literal["EXCLUSIVE", "MPS", "MIG_HOST", "STATIC_COLOCATED"]
+        ] = {}
         exclusive_owner: dict[int, str] = {}
         mig_slice_profiles: dict[tuple[int, str], tuple[str, PartitionMode]] = {}
 
@@ -370,11 +460,15 @@ class HypervisorStackConfig(StrictModel):
                     raise ValueError(f"Port collision detected across VMs: {port}")
                 seen_ports.add(port)
 
-            t_class: Literal["EXCLUSIVE", "MPS", "MIG_HOST"] = (
-                "EXCLUSIVE"
-                if vm.partition_mode == PartitionMode.EXCLUSIVE
-                else ("MPS" if vm.partition_mode == PartitionMode.MPS else "MIG_HOST")
-            )
+            t_class: Literal["EXCLUSIVE", "MPS", "MIG_HOST", "STATIC_COLOCATED"]
+            if vm.partition_mode == PartitionMode.EXCLUSIVE:
+                t_class = "EXCLUSIVE"
+            elif vm.partition_mode == PartitionMode.MPS:
+                t_class = "MPS"
+            elif vm.partition_mode == PartitionMode.STATIC_COLOCATED:
+                t_class = "STATIC_COLOCATED"
+            else:
+                t_class = "MIG_HOST"
 
             for gpu in vm.gpu_indices:
                 if not (0 <= gpu < self.node_gpu_count):
@@ -432,7 +526,7 @@ class Diagnostic(StrictModel):
 
 
 class ResolvedBackends(StrictModel):
-    """Concrete SGLang CUDA kernels resolved for an AI VM on a specific SM architecture."""
+    """Concrete inference CUDA kernels resolved for an AI VM on a specific SM architecture."""
 
     attention_backend: AttentionBackend
     gemm_backend: GemmBackend
@@ -440,6 +534,7 @@ class ResolvedBackends(StrictModel):
     quantization_flag: str | None = None
     uses_deepgemm_jit: bool = False
     is_degraded_compute: bool = False
+    rationale: str | None = None
 
 
 class MigPlacement(StrictModel):
@@ -478,7 +573,7 @@ class GpuPhysicalPlan(StrictModel):
     """Physical host-level configuration plan for a single GPU on the node."""
 
     gpu_index: int
-    tenancy_class: Literal["IDLE", "EXCLUSIVE", "MPS", "MIG_HOST"]
+    tenancy_class: Literal["IDLE", "EXCLUSIVE", "MPS", "MIG_HOST", "STATIC_COLOCATED"]
     mig_enabled: bool
     mig_placements: tuple[MigPlacement, ...] = ()
     mig_cgi_ordered_profiles: tuple[str, ...] = ()
@@ -491,10 +586,15 @@ class VmPlanResult(StrictModel):
 
     vm_id: str
     name: str
+    engine: Literal["sglang", "vllm"] = "sglang"
+    container_image: str = ""
     sla_tier: Literal["realtime", "standard", "batch"]
     partition_mode: PartitionMode
     gpu_indices: tuple[int, ...]
     numa_node: int
+    boot_order: int = 0
+    startup_stage: int = 0
+    depends_on_vms: tuple[str, ...] = ()
     mig_profile: str | None = None
     mig_slice_id: str | None = None
     mig_placement_start: int | None = None
@@ -502,7 +602,10 @@ class VmPlanResult(StrictModel):
     mps_pinned_mem_limit_gib: float | None = None
     domain_id: str
     domain_total_hbm_gib: float
+    hbm_budget_gib: float = 0.0
     effective_hbm_budget_gib: float
+    prior_allocated_hbm_gib: float = 0.0
+    free_vram_at_launch_gib: float = 0.0
     backbone_weights_gib: float
     engram_hbm_gib: float
     engram_host_ram_gib: float
@@ -512,6 +615,7 @@ class VmPlanResult(StrictModel):
     shared_overhead_share_gib: float
     available_kv_gib: float
     pre_kv_utilization_pct: float
+    mem_fraction_static: float = 0.0
     recommended_mem_fraction_static: float
     kv_replication_factor: int
     max_kv_tokens: int

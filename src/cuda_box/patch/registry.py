@@ -171,7 +171,7 @@ class CudaGraphGuard:
                 "stream capture (lazy JIT initialization is forbidden under capture)."
             )
 
-        # CG-02 (Explicit Non-Default Stream — RT-10): reject None and legacy default stream 0.
+        # CG-02 (Explicit Non-Default Stream, RT-10): reject None and legacy default stream 0.
         need_stream = (
             self.require_explicit_stream
             if require_explicit_stream is None
